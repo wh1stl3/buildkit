@@ -6,6 +6,8 @@ shared mechanism for device-owned build data, not a device repository.
 Python 3.11 or newer is required. Check out a fixed commit or tag as a
 directory named `buildkit` and put its parent on `PYTHONPATH`; record the exact
 commit in the device repository. Upgrades require an explicit pin change.
+For the PortingiOS workspace, `buildkit/` is alongside `enuma/`, `nuwa/`, and
+`UniXNU/`; from `enuma/UniXNU-enuma/` its path is `../../buildkit`.
 
 The root Python files implement the mechanism, `steps/` contains the five step
 adapters, `tests/` contains host tests and fake tools, and `profiles/example/`

@@ -5,7 +5,9 @@
 当成现有实现已经完成接入验收。
 
 1. 将 buildkit 以 commit 或 tag 固定到独立检出，记录完整 commit；
-   不在设备仓复制或修改共享代码。
+   不在设备仓复制或修改共享代码。PortingiOS 工作区中 `buildkit/`
+   与 `enuma/`、`nuwa/`、`UniXNU/` 同级；从 `enuma/UniXNU-enuma/`
+   引用为 `../../buildkit`。
 2. 在设备仓准备符合官方 schema 的 `board.toml`、defconfig、补丁
    series 和已固定的源码及工具链，声明并核对外部输入身份和哈希。
 3. 在设备仓准备 profile、工具注册和能力声明。注册实际工具与版本，
