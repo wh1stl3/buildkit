@@ -1,0 +1,4 @@
+# Illustrative only; not a supported capability schema.
+[capabilities]
+prepare = true
+device_access = false

@@ -1,0 +1,5 @@
+# Illustrative only: no parser or executable tools are registered by this file.
+[tools.prepare]
+kind = "cli"
+argv = ["example-tool", "prepare", "{outdir}"]
+version_probe = ["example-tool", "--version"]

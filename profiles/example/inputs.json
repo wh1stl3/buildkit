@@ -1,0 +1,9 @@
+{
+  "description": "Illustrative only; not an input parser schema or a usable board profile",
+  "inputs": [
+    {
+      "path": "inputs/example.bin",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  ]
+}
