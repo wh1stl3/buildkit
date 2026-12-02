@@ -1,16 +1,22 @@
 import json
+import os
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 from .cache import Cache
 from .key import digest, key
-from .nodes import NODES
+from .nodes import NODES, load_profile
 
 
 def build(profile, tool, work, cache, to=None, cache_enabled=True):
     profile, tool, work = Path(profile), Path(tool), Path(work)
-    config = json.loads((profile / "profile.json").read_text(encoding="utf-8"))
+    profile_path, config = load_profile(profile)
+    if "nodes" in config:
+        return build_nodes(profile_path, config, work, cache, to, cache_enabled)
+    profile = profile_path.parent
     work.mkdir(parents=True, exist_ok=True)
     store = Cache(cache) if cache_enabled else None
     nodes = {node.name: node for node in NODES}
@@ -48,6 +54,81 @@ def build(profile, tool, work, cache, to=None, cache_enabled=True):
             executed.append(name)
         keys[name], done[name] = action, output
         visiting.remove(name)
+
+    visit(to)
+    return done, executed, keys
+
+
+def build_nodes(profile, config, work, cache, to, cache_enabled):
+    nodes = config["nodes"]
+    to = to or next(reversed(nodes))
+    if to not in nodes:
+        raise ValueError(f"unknown node: {to}")
+    work = work.resolve()
+    work.mkdir(parents=True, exist_ok=True)
+    root = (profile.parent / config.get("root", ".")).resolve()
+    store = Cache(Path(cache) / "profile-nodes") if cache_enabled else None
+    done, executed, keys = {}, [], {}
+
+    def visit(name):
+        if name in done:
+            return
+        node = nodes[name]
+        dependencies = [item["node"] for item in node["inputs"] if "node" in item]
+        for dep in dependencies:
+            visit(dep)
+        inputs = []
+        for item in node["inputs"]:
+            if "path" in item:
+                path = (root / item["path"]).resolve()
+                actual = digest(path)
+                if actual != item["sha256"]:
+                    raise ValueError(f"input mismatch for {name}: {item['path']}")
+                inputs.append({"path": str(path), "sha256": actual})
+            else:
+                inputs.append({"node": item["node"], "key": keys[item["node"]],
+                               "outputs": [digest(p) for p in done[item["node"]]]})
+        cwd = (root / node.get("cwd", ".")).resolve()
+        program = node["command"][0]
+        executable = (str(cwd / program) if os.path.dirname(program)
+                      else shutil.which(program, path=os.environ.get("PATH")))
+        if executable is None or not Path(executable).is_file():
+            raise ValueError(f"tool not found for {name}: {program}")
+        executable = str(Path(executable).resolve())
+        declaration = {"node": name, "command": node["command"], "cwd": str(cwd),
+                       "outputs": node["outputs"], "inputs": inputs,
+                       "toolchain": {"executable": executable, "sha256": digest(executable),
+                                     "identifier": config.get("toolchain")},
+                       "parameters": config.get("parameters", {})}
+        action = key(declaration)
+        out = Path(tempfile.mkdtemp(prefix=name + "-", dir=work))
+        outputs = [out / value[6:] for value in node["outputs"]]
+        if store is None or not store.get_files(action, outputs):
+            command = []
+            for arg in node["command"]:
+                if arg.startswith("{node:") and arg.endswith("}") and arg.count("{") == 1:
+                    dep = arg[6:-1]
+                    if dep not in dependencies:
+                        raise ValueError(f"undeclared command dependency: {dep}")
+                    command.extend(str(p) for p in done[dep])
+                else:
+                    if "{node:" in arg:
+                        raise ValueError(f"node placeholder must be a whole argument: {arg}")
+                    command.append(arg.replace("{out}", str(out)))
+            command[0] = executable
+            try:
+                subprocess.run(command, cwd=cwd, check=True, capture_output=True)
+            except subprocess.CalledProcessError as exc:
+                error = exc.stderr.decode(errors="replace").strip()
+                raise RuntimeError(f"node {name} failed (exit {exc.returncode}); "
+                                   f"outputs retained at {out}: {error}") from exc
+            for output in outputs:
+                if not output.is_file():
+                    raise ValueError(f"missing output for {name}: {output}")
+            if store is not None:
+                store.put_files(action, outputs)
+            executed.append(name)
+        keys[name], done[name] = action, outputs
 
     visit(to)
     return done, executed, keys

@@ -10,7 +10,7 @@ from pathlib import Path
 from .cache import CacheCorrupt
 from .delivery import publish, verify
 from .key import digest, key
-from .nodes import NODES
+from .nodes import NODES, load_profile
 from .pipeline import build
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -52,8 +52,31 @@ def tree_digest(root):
 
 
 def check_profile_inputs(profile, deny_history=False):
-    profile = Path(profile).resolve()
-    config = json.loads(profile.read_text(encoding="utf-8"))
+    profile, config = load_profile(profile)
+    if "nodes" in config:
+        root = (profile.parent / config.get("root", ".")).resolve()
+        seen, histories = {}, set()
+        for node in config["nodes"].values():
+            for item in node["inputs"]:
+                if "path" not in item:
+                    continue
+                path = Path(os.path.abspath(root / item["path"]))
+                if path in seen and seen[path] != item["sha256"]:
+                    raise CheckFailure(f"conflicting declarations: {item['path']}")
+                seen[path] = item["sha256"]
+                parts = path.parts
+                if any(part == "out" and i + 1 < len(parts) and parts[i + 1] != "current"
+                       for i, part in enumerate(parts)):
+                    histories.add(path)
+                    print(f"HISTORY {item['path']}")
+                if not path.is_file() or digest(path) != item["sha256"]:
+                    raise CheckFailure(f"missing or mismatched input: {item['path']}")
+                print(f"OK {item['path']}")
+        print(f"inputs: {len(seen)} unique files, 0 failures, "
+              f"{len(histories)} historical dependencies")
+        if deny_history and histories:
+            raise CheckFailure("profile inputs incomplete or history denied")
+        return
     root = (profile.parent / config["root"]).resolve()
     entries = config["inputs"]
     require(isinstance(entries, list) and entries, "profile inputs must be a nonempty list")

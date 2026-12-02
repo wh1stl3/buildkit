@@ -1,4 +1,5 @@
 __pycache__/
 *.py[cod]
 /.bk-cache/
+/.bk-work/
 /out/

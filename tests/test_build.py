@@ -10,9 +10,88 @@ from pathlib import Path
 from bk.checks import PROFILES, ROOT
 from bk.delivery import verify
 from bk.key import digest
+from bk.pipeline import build
 
 
 class BuildTests(unittest.TestCase):
+    def test_profile_nodes_build_cache_and_failures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source"
+            other = root / "other"
+            source.write_text("first")
+            other.write_text("other")
+            tool = ROOT / "tests" / "fixtures" / "fake_tool.py"
+
+            def file_input(path):
+                return {"path": str(path), "sha256": digest(path)}
+
+            def node(name, path, deps=()):
+                return {"command": [sys.executable, "-B", str(tool), name,
+                                    "{out}/result", str(path)]
+                                   + ["{node:" + dep + "}" for dep in deps],
+                        "inputs": [file_input(tool), file_input(path)]
+                                  + [{"node": dep} for dep in deps],
+                        "outputs": ["{out}/result"], "cwd": "."}
+
+            nodes = {"headers": node("headers", source),
+                     "other": node("other", other),
+                     "library": node("library", source, ("headers", "other")),
+                     "downstream": node("downstream", other, ("library",))}
+            profile = root / "profile.json"
+
+            def save():
+                profile.write_text(json.dumps({"nodes": nodes}), encoding="utf-8")
+
+            save()
+            env = {**os.environ, "PYTHONPATH": str(ROOT)}
+            command = [sys.executable, "-B", "-m", "bk", "build",
+                       "--profile", str(profile), "--to=library", "--json"]
+
+            def run():
+                return subprocess.run(command, cwd=root, env=env, text=True,
+                                      capture_output=True)
+
+            first = run()
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertEqual(json.loads(first.stdout)["executed"],
+                             ["headers", "other", "library"])
+            warm = run()
+            self.assertEqual(warm.returncode, 0, warm.stderr)
+            self.assertEqual(json.loads(warm.stdout)["executed"], [])
+            check = subprocess.run([sys.executable, "-B", "-m", "bk", "check",
+                                    "inputs", "--profile", str(profile)],
+                                   cwd=root, env=env, text=True, capture_output=True)
+            self.assertEqual(check.returncode, 0, check.stderr)
+
+            source.write_text("changed")
+            nodes["headers"]["inputs"][1] = file_input(source)
+            nodes["library"]["inputs"][1] = file_input(source)
+            save()
+            changed = run()
+            self.assertEqual(changed.returncode, 0, changed.stderr)
+            self.assertEqual(json.loads(changed.stdout)["executed"], ["headers", "library"])
+
+            _, _, keys = build(profile, tool, root / "inspect", root / ".bk-cache",
+                               to="library")
+            entry = root / ".bk-cache" / "profile-nodes" / keys["library"]
+            (entry / "0").write_text("corrupt")
+            recovered = run()
+            self.assertEqual(recovered.returncode, 0, recovered.stderr)
+            self.assertEqual(json.loads(recovered.stdout)["executed"], ["library"])
+
+            before = verify(root / "out" / "current")
+            cache_before = {p.name for p in (root / ".bk-cache" / "profile-nodes").iterdir()}
+            nodes["library"]["command"] = [sys.executable, "-c", "pass"]
+            save()
+            failed = run()
+            self.assertEqual(failed.returncode, 1)
+            self.assertIn("missing output for library", failed.stderr)
+            self.assertEqual(verify(root / "out" / "current"), before)
+            self.assertEqual(cache_before, {p.name for p in
+                             (root / ".bk-cache" / "profile-nodes").iterdir()})
+            self.assertTrue(list((root / ".bk-work").glob("build-*/library-*")))
+
     def test_build_incremental_partial_and_no_cache(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

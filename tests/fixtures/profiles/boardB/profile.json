@@ -1,1 +1,1 @@
-{"source_pin":"fixture-source-v1","mechanism_pin":"eca0a4ad35241a0a0657b26c43507757dc5f00d225bbec0b2cb4ec6241218a88","inputs":{"prepare":"prepare.txt","definition":"definition.txt","payload":"payload.txt","firmware":"firmware.txt","bootimg":"bootimg.txt"}}
+{"source_pin":"fixture-source-v1","mechanism_pin":"01f4e265bb7f1125412d49a10d7dacb59af7d256acefd5e42ef1dc10f546fc86","inputs":{"prepare":"prepare.txt","definition":"definition.txt","payload":"payload.txt","firmware":"firmware.txt","bootimg":"bootimg.txt"}}

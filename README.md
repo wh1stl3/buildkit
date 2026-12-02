@@ -1,8 +1,8 @@
 # Portable buildkit
 
-This repository contains a stdlib-only fixture implementation of the four
-requirements in [requirements](docs/requirements.md). It is not integrated
-with real device build recipes and does not build kernels.
+This repository contains a stdlib-only build pipeline and fixture checks for
+the four requirements in [requirements](docs/requirements.md). It is not
+integrated with real device build recipes and does not build kernels.
 
 Run from this directory with Python 3.11 or newer:
 
@@ -30,14 +30,25 @@ fail. Paths beneath `out/<name>` other than `out/current` are reported as
 historical dependencies and fail only with `--deny-history`. This is a
 declaration check, not proof of a complete recipe or isolation from history.
 
-The build command currently accepts fixture `profile.json` profiles and uses the
-fixture tool. It builds the final node by default; `--to` selects a partial
-target, `--cache=off` disables action-cache reads and writes, and `--json`
-emits machine-readable results. The working directory owns `.bk-cache/` and
-the atomic `out/current/` delivery.
+Build accepts either the existing fixture profile or a JSON profile containing
+an ordered `nodes` object. Each node declares `command` as an argument array,
+`inputs` as `{ "path": "...", "sha256": "..." }` file pins or
+`{ "node": "..." }` dependencies, and `outputs` as paths beneath `{out}/`.
+Paths and optional `cwd` are relative to the profile's `root` (default `.`),
+itself relative to the profile file. The command expands `{out}` to the node's
+private directory; a whole argument `{node:name}` expands to all declared
+outputs of that dependency. Scripts and other files read by a command must be
+declared as inputs. Optional `toolchain` and `parameters` values participate
+in each action key, along with the executable digest and declared inputs.
+`bk check inputs --profile` checks the same node declarations and file pins.
 
-The pipeline hashes declared fixture inputs, tool script and upstream action
-keys. Cache hits are digest checked; corrupt entries stop the build. Delivery
+The last declared node is the default target; `--to` selects a partial target
+and its ancestors, `--cache=off` disables cache reads and writes, and `--json`
+emits machine-readable results. Node work directories, including failed runs,
+remain under `.bk-work/`. The working directory owns `.bk-cache/` and the atomic
+`out/current/` delivery, whose files are named `node-index.bin`.
+New-style cache hits are digest checked and corrupt entries are rebuilt; legacy
+fixture cache hits still report corruption as an error. Delivery
 uses a verified suite directory and an atomically replaced `out/current`
 symlink. This is a single-writer mechanism; it is not an authentication or
 concurrency protocol. Previous skeletons are retained under `archive/`.

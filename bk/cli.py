@@ -7,7 +7,7 @@ from pathlib import Path
 
 from .checks import CheckFailure, TOOL, check_profile_inputs, metadata, run
 from .delivery import publish
-from .nodes import NODES
+from .nodes import NODES, load_profile
 from .pipeline import build
 
 
@@ -23,26 +23,51 @@ def main(argv=None):
     check.add_argument("--profile", type=Path)
     command = sub.add_parser("build")
     command.add_argument("--profile", required=True, type=Path)
-    command.add_argument("--to", choices=[node.name for node in NODES],
-                         default=NODES[-1].name)
+    command.add_argument("--to")
     command.add_argument("--cache", choices=("on", "off"), default="on")
     command.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     if args.command == "build":
         try:
             profile = args.profile.resolve()
+            profile_path, config = load_profile(profile)
             out = Path.cwd() / "out"
-            with tempfile.TemporaryDirectory(prefix="bk-build-") as tmp:
+            if "nodes" in config:
+                nodes = config["nodes"]
+                target = args.to or next(reversed(nodes))
+                work_root = Path.cwd() / ".bk-work"
+                work_root.mkdir(exist_ok=True)
+                tmp = tempfile.mkdtemp(prefix="build-", dir=work_root)
                 outputs, executed, _ = build(
                     profile, TOOL, Path(tmp), Path.cwd() / ".bk-cache",
-                    to=args.to, cache_enabled=args.cache == "on")
-                partial = args.to != NODES[-1].name
-                publish(out, outputs, {**metadata(profile, outputs), "partial": partial})
+                    to=target, cache_enabled=args.cache == "on")
+                partial = target != next(reversed(nodes))
+                files = {f"{name}-{index}": path for name, paths in outputs.items()
+                         for index, path in enumerate(paths)}
+                inputs = [{"name": f"{name}-{index}", "sha256": item["sha256"]}
+                          for name in outputs
+                          for index, item in enumerate(nodes[name]["inputs"])
+                          if "path" in item]
+                info = {"source_pin": str(profile_path), "patches": [],
+                        "toolchain": {"identifier": config.get("toolchain", "host")},
+                        "inputs": inputs, "partial": partial}
+                publish(out, files, info)
+            else:
+                target = args.to or NODES[-1].name
+                if target not in [node.name for node in NODES]:
+                    parser.error("unknown node: " + target)
+                with tempfile.TemporaryDirectory(prefix="bk-build-") as tmp:
+                    outputs, executed, _ = build(
+                        profile, TOOL, Path(tmp), Path.cwd() / ".bk-cache",
+                        to=target, cache_enabled=args.cache == "on")
+                    partial = target != NODES[-1].name
+                    publish(out, outputs, {**metadata(profile_path.parent, outputs),
+                                           "partial": partial})
             result = {"executed": executed,
                       "reused": [name for name in outputs if name not in executed],
                       "manifest": str(out / "current" / "manifest.json"),
                       "partial": partial}
-        except (OSError, RuntimeError, ValueError, KeyError,
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError,
                 subprocess.CalledProcessError) as exc:
             print(f"FAIL build: {exc}", file=sys.stderr)
             return 1

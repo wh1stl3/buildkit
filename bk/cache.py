@@ -1,5 +1,7 @@
 import json
+import os
 import shutil
+import tempfile
 from pathlib import Path
 
 from .key import digest, encode
@@ -35,3 +37,36 @@ class Cache:
         shutil.copyfile(output, entry / "output")
         record = {"key": key, "sha256": digest(entry / "output")}
         (entry / "record.json").write_bytes(encode(record))
+
+    def get_files(self, action, outputs):
+        entry = self.root / action
+        if not entry.exists():
+            return False
+        try:
+            record = json.loads((entry / "record.json").read_text(encoding="utf-8"))
+            hashes = record["sha256"]
+            if (set(record) != {"key", "sha256"} or record["key"] != action
+                    or not isinstance(hashes, list) or len(hashes) != len(outputs)):
+                raise ValueError("invalid record")
+            for index, sha in enumerate(hashes):
+                if digest(entry / str(index)) != sha:
+                    raise ValueError("output digest")
+            for index, output in enumerate(outputs):
+                output.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(entry / str(index), output)
+        except (OSError, ValueError, TypeError, KeyError):
+            return False
+        return True
+
+    def put_files(self, action, outputs):
+        stage = Path(tempfile.mkdtemp(prefix=".stage-", dir=self.root))
+        hashes = []
+        for index, output in enumerate(outputs):
+            shutil.copyfile(output, stage / str(index))
+            hashes.append(digest(stage / str(index)))
+        (stage / "record.json").write_bytes(encode({"key": action, "sha256": hashes}))
+        entry = self.root / action
+        if entry.exists():
+            quarantine = Path(tempfile.mkdtemp(prefix=".corrupt-", dir=self.root))
+            os.replace(entry, quarantine / "entry")
+        os.replace(stage, entry)
