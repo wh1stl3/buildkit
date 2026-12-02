@@ -1,5 +1,7 @@
 import hashlib
 import json
+import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -47,6 +49,64 @@ def clone(root, name="boardA"):
 def tree_digest(root):
     return [(p.relative_to(root).as_posix(), digest(p))
             for p in sorted(root.rglob("*.py")) if p.is_file()]
+
+
+def check_profile_inputs(profile, deny_history=False):
+    profile = Path(profile).resolve()
+    config = json.loads(profile.read_text(encoding="utf-8"))
+    root = (profile.parent / config["root"]).resolve()
+    entries = config["inputs"]
+    require(isinstance(entries, list) and entries, "profile inputs must be a nonempty list")
+    seen, valid_paths, failures, histories = {}, set(), [], set()
+
+    def check(entry, field):
+        name, sha, size = entry[field], entry["sha256"], entry["bytes"]
+        if (not isinstance(name, str) or not name or not isinstance(sha, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", sha)
+                or type(size) is not int or size < 0):
+            raise CheckFailure(f"invalid input declaration: {entry!r}")
+        path = Path(os.path.abspath(root / name))
+        previous = seen.get(path)
+        if previous is not None:
+            if previous != (sha, size):
+                failures.append(f"conflicting declarations: {name}")
+            return path, previous == (sha, size) and path in valid_paths
+        seen[path] = (sha, size)
+        parts = path.parts
+        if any(part == "out" and i + 1 < len(parts) and parts[i + 1] != "current"
+               for i, part in enumerate(parts)):
+            histories.add(path)
+            print(f"HISTORY {name}")
+        if not path.is_file():
+            failures.append(f"missing file: {name}")
+        else:
+            actual_size = path.stat().st_size
+            actual_sha = digest(path)
+            if actual_size != size or actual_sha != sha:
+                failures.append(f"mismatch: {name} (bytes {actual_size}/{size}, "
+                                f"sha256 {actual_sha}/{sha})")
+            else:
+                print(f"OK {name}")
+                valid_paths.add(path)
+                return path, True
+        return path, False
+
+    for entry in entries:
+        if ("path" in entry) == ("inventory" in entry):
+            raise CheckFailure(f"input must have exactly one path or inventory: {entry!r}")
+        field = "inventory" if "inventory" in entry else "path"
+        path, valid = check(entry, field)
+        if field == "inventory" and valid:
+            inventory = json.loads(path.read_text(encoding="utf-8"))
+            require(isinstance(inventory["inputs"], list), "inventory inputs must be a list")
+            for item in inventory["inputs"]:
+                check(item, "path")
+    for failure in failures:
+        print(f"FAIL {failure}")
+    print(f"inputs: {len(seen)} unique files, {len(failures)} failures, "
+          f"{len(histories)} historical dependencies")
+    if failures or (deny_history and histories):
+        raise CheckFailure("profile inputs incomplete or history denied")
 
 
 def inputs(deny_history=False):

@@ -20,6 +20,16 @@ runs a poisoned-history fixture and compares its outputs with the clean run;
 neither mode is operating-system-level isolation. Checks run subprocesses
 through the pipeline.
 
+`bk check inputs --profile=path/to/profile.json [--cache=empty] [--deny-history]`
+checks declarations without building or consulting a cache. The profile contains
+`root` (relative to the profile file) and a nonempty `inputs` array. Each entry
+has `path` or `inventory`, `sha256`, and `bytes`; paths are relative to `root`
+unless absolute. A pinned inventory JSON contains an `inputs` array of file
+declarations in the same root. Duplicate paths count once; conflicting pins
+fail. Paths beneath `out/<name>` other than `out/current` are reported as
+historical dependencies and fail only with `--deny-history`. This is a
+declaration check, not proof of a complete recipe or isolation from history.
+
 The build command currently accepts fixture `profile.json` profiles and uses the
 fixture tool. It builds the final node by default; `--to` selects a partial
 target, `--cache=off` disables action-cache reads and writes, and `--json`

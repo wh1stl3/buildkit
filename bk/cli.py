@@ -5,7 +5,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from .checks import CheckFailure, TOOL, metadata, run
+from .checks import CheckFailure, TOOL, check_profile_inputs, metadata, run
 from .delivery import publish
 from .nodes import NODES
 from .pipeline import build
@@ -20,6 +20,7 @@ def main(argv=None):
     check.add_argument("--deny-history", action="store_true")
     check.add_argument("--fixture", choices=("two-rounds", "two-boards-one-pin"))
     check.add_argument("--cases")
+    check.add_argument("--profile", type=Path)
     command = sub.add_parser("build")
     command.add_argument("--profile", required=True, type=Path)
     command.add_argument("--to", choices=[node.name for node in NODES],
@@ -52,21 +53,26 @@ def main(argv=None):
                 print(f"{name}={value if name == 'manifest' else json.dumps(value)}")
         return 0
     expected = {
-        "inputs": (args.cache == "empty"
+        "inputs": ((args.cache == "empty" or args.profile is not None)
                    and args.fixture is None and args.cases is None),
         "delivery": (args.fixture == "two-rounds" and args.cache is None
-                     and not args.deny_history and args.cases is None),
+                     and not args.deny_history and args.cases is None
+                     and args.profile is None),
         "reuse": (args.fixture == "two-boards-one-pin" and args.cache is None
-                  and not args.deny_history and args.cases is None),
+                   and not args.deny_history and args.cases is None
+                   and args.profile is None),
         "cache": (args.cases == "warm-hit,leaf-change,corrupt-hit,clear-rebuild"
-                  and args.cache is None and not args.deny_history
-                  and args.fixture is None),
+                   and args.cache is None and not args.deny_history
+                   and args.fixture is None and args.profile is None),
     }
     if not expected[args.name]:
         parser.error("invalid options for check " + args.name)
     try:
-        run(args.name, deny_history=args.deny_history)
-    except (CheckFailure, OSError, RuntimeError, ValueError) as exc:
+        if args.profile is not None:
+            check_profile_inputs(args.profile, args.deny_history)
+        else:
+            run(args.name, deny_history=args.deny_history)
+    except (CheckFailure, OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
         print(f"FAIL {args.name}: {exc}", file=sys.stderr)
         return 1
     print(f"PASS {args.name}")

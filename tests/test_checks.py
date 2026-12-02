@@ -1,4 +1,10 @@
+import hashlib
+import io
+import json
+import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
 from unittest.mock import patch
 
 from bk import checks
@@ -25,3 +31,59 @@ class CheckTests(unittest.TestCase):
                     "bk.checks.build", wraps=checks.build) as build:
                 self.assertEqual(main(["check", "inputs", "--cache=empty"] + options), 0)
                 self.assertEqual(build.call_count, expected)
+
+    def test_profile_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "out" / "old").mkdir(parents=True)
+            source = root / "out" / "old" / "input"
+            source.write_bytes(b"good")
+            item = {"path": "out/old/input", "bytes": 4,
+                    "sha256": hashlib.sha256(b"good").hexdigest()}
+            inventory = root / "inventory.json"
+            inventory.write_text(json.dumps({"inputs": [item]}), encoding="utf-8")
+            data = inventory.read_bytes()
+            profile = root / "profile.json"
+            config = {"root": ".", "inputs": [
+                {"inventory": "inventory.json", "bytes": len(data),
+                 "sha256": hashlib.sha256(data).hexdigest()}, item]}
+            profile.write_text(json.dumps(config), encoding="utf-8")
+
+            def run(*options):
+                output = io.StringIO()
+                with redirect_stdout(output), redirect_stderr(output):
+                    result = main(["check", "inputs", "--profile", str(profile), *options])
+                return result, output.getvalue()
+
+            result, output = run("--cache=empty")
+            self.assertEqual(result, 0)
+            self.assertIn("2 unique files, 0 failures, 1 historical dependencies", output)
+            self.assertEqual(run("--deny-history")[0], 1)
+            source.write_bytes(b"evil")
+            result, output = run()
+            self.assertEqual(result, 1)
+            self.assertIn("mismatch: out/old/input", output)
+            source.unlink()
+            result, output = run()
+            self.assertEqual(result, 1)
+            self.assertIn("missing file: out/old/input", output)
+
+    def test_profile_inventory_pin_and_current(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "out" / "current").mkdir(parents=True)
+            (root / "out" / "current" / "file").write_bytes(b"x")
+            item = {"path": "out/current/file", "bytes": 1,
+                    "sha256": hashlib.sha256(b"x").hexdigest()}
+            profile = root / "profile.json"
+            profile.write_text(json.dumps({"root": ".", "inputs": [item]}))
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["check", "inputs", "--profile", str(profile),
+                                       "--deny-history"]), 0)
+            (root / "inventory.json").write_text(json.dumps({"inputs": [item]}))
+            profile.write_text(json.dumps({"root": ".", "inputs": [
+                {"inventory": "inventory.json", "bytes": 0, "sha256": "0" * 64}]}))
+            output = io.StringIO()
+            with redirect_stdout(output), redirect_stderr(output):
+                self.assertEqual(main(["check", "inputs", "--profile", str(profile)]), 1)
+            self.assertNotIn("OK out/current/file", output.getvalue())
