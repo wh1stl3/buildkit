@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from bk import checks
 from bk.cli import main
+from bk.key import input_digest
 
 
 class CheckTests(unittest.TestCase):
@@ -87,3 +88,51 @@ class CheckTests(unittest.TestCase):
             with redirect_stdout(output), redirect_stderr(output):
                 self.assertEqual(main(["check", "inputs", "--profile", str(profile)]), 1)
             self.assertNotIn("OK out/current/file", output.getvalue())
+
+    def test_node_kinds_deny_legacy_and_deduplicate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / ".cache" / "sources" / "header"
+            source.parent.mkdir(parents=True)
+            source.write_bytes(b"legacy")
+            item = {"path": ".cache/sources/header", "kind": "legacy",
+                    "sha256": hashlib.sha256(b"legacy").hexdigest()}
+            node = {"command": ["true"], "inputs": [item, dict(item)],
+                    "outputs": ["{out}/result"]}
+            profile = root / "profile.json"
+            profile.write_text(json.dumps({"nodes": {"headers": node}}))
+            output = io.StringIO()
+            with redirect_stdout(output), redirect_stderr(output):
+                self.assertEqual(main(["check", "inputs", "--profile", str(profile),
+                                       "--deny-history"]), 1)
+            self.assertEqual(output.getvalue().count("HISTORY "), 1)
+            self.assertIn("1 unique files, 0 failures, 1 historical dependencies",
+                          output.getvalue())
+            item["kind"] = "unknown"
+            node["inputs"] = [item]
+            profile.write_text(json.dumps({"nodes": {"headers": node}}))
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                self.assertEqual(main(["check", "inputs", "--profile", str(profile)]), 1)
+
+            node["inputs"] = [{"node": "headers", "kind": "legacy"}]
+            profile.write_text(json.dumps({"nodes": {"headers": node}}))
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                self.assertEqual(main(["check", "inputs", "--profile", str(profile)]), 1)
+
+    def test_node_directory_digest_catches_changed_and_added_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source"
+            source.mkdir()
+            (source / "one").write_text("first")
+            item = {"path": "source", "kind": "source", "sha256": input_digest(source)}
+            profile = root / "profile.json"
+            profile.write_text(json.dumps({"nodes": {"headers": {
+                "command": ["true"], "inputs": [item], "outputs": ["{out}/result"]}}}))
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                self.assertEqual(main(["check", "inputs", "--profile", str(profile)]), 0)
+                (source / "one").write_text("changed")
+                self.assertEqual(main(["check", "inputs", "--profile", str(profile)]), 1)
+                (source / "one").write_text("first")
+                (source / "two").write_text("added")
+                self.assertEqual(main(["check", "inputs", "--profile", str(profile)]), 1)

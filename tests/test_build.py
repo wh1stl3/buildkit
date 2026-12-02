@@ -31,7 +31,7 @@ class BuildTests(unittest.TestCase):
                                     "{out}/result", str(path)]
                                    + ["{node:" + dep + "}" for dep in deps],
                         "inputs": [file_input(tool), file_input(path)]
-                                  + [{"node": dep} for dep in deps],
+                                  + [{"node": dep, "kind": "generated"} for dep in deps],
                         "outputs": ["{out}/result"], "cwd": "."}
 
             nodes = {"headers": node("headers", source),
@@ -59,6 +59,11 @@ class BuildTests(unittest.TestCase):
             warm = run()
             self.assertEqual(warm.returncode, 0, warm.stderr)
             self.assertEqual(json.loads(warm.stdout)["executed"], [])
+            nodes["headers"]["inputs"][1]["kind"] = "source"
+            save()
+            reclassified = run()
+            self.assertEqual(reclassified.returncode, 0, reclassified.stderr)
+            self.assertEqual(json.loads(reclassified.stdout)["executed"], ["headers", "library"])
             check = subprocess.run([sys.executable, "-B", "-m", "bk", "check",
                                     "inputs", "--profile", str(profile)],
                                    cwd=root, env=env, text=True, capture_output=True)

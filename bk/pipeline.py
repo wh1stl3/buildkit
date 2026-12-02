@@ -7,7 +7,7 @@ import tempfile
 from pathlib import Path
 
 from .cache import Cache
-from .key import digest, key
+from .key import digest, input_digest, key
 from .nodes import NODES, load_profile
 
 
@@ -81,13 +81,15 @@ def build_nodes(profile, config, work, cache, to, cache_enabled):
         for item in node["inputs"]:
             if "path" in item:
                 path = (root / item["path"]).resolve()
-                actual = digest(path)
+                actual = input_digest(path)
                 if actual != item["sha256"]:
                     raise ValueError(f"input mismatch for {name}: {item['path']}")
-                inputs.append({"path": str(path), "sha256": actual})
+                inputs.append({"path": str(path), "sha256": actual,
+                               **({"kind": item["kind"]} if "kind" in item else {})})
             else:
                 inputs.append({"node": item["node"], "key": keys[item["node"]],
-                               "outputs": [digest(p) for p in done[item["node"]]]})
+                               "outputs": [digest(p) for p in done[item["node"]]],
+                               **({"kind": item["kind"]} if "kind" in item else {})})
         cwd = (root / node.get("cwd", ".")).resolve()
         program = node["command"][0]
         executable = (str(cwd / program) if os.path.dirname(program)

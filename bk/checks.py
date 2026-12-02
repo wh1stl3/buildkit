@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .cache import CacheCorrupt
 from .delivery import publish, verify
-from .key import digest, key
+from .key import digest, input_digest, key
 from .nodes import NODES, load_profile
 from .pipeline import build
 
@@ -65,11 +65,13 @@ def check_profile_inputs(profile, deny_history=False):
                     raise CheckFailure(f"conflicting declarations: {item['path']}")
                 seen[path] = item["sha256"]
                 parts = path.parts
-                if any(part == "out" and i + 1 < len(parts) and parts[i + 1] != "current"
-                       for i, part in enumerate(parts)):
+                if item.get("kind") == "legacy" or any(
+                        part == "out" and i + 1 < len(parts) and parts[i + 1] != "current"
+                        for i, part in enumerate(parts)):
+                    if path not in histories:
+                        print(f"HISTORY {item['path']}")
                     histories.add(path)
-                    print(f"HISTORY {item['path']}")
-                if not path.is_file() or digest(path) != item["sha256"]:
+                if not path.exists() or input_digest(path) != item["sha256"]:
                     raise CheckFailure(f"missing or mismatched input: {item['path']}")
                 print(f"OK {item['path']}")
         print(f"inputs: {len(seen)} unique files, 0 failures, "

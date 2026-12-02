@@ -19,6 +19,8 @@ NODES = (
     Node("bootimg", ("payload", "firmware"), "bootimg"),
 )
 
+INPUT_KINDS = frozenset({"source", "patched-source", "generated", "external", "legacy"})
+
 
 def load_profile(path):
     path = Path(path).resolve()
@@ -53,13 +55,15 @@ def load_profile(path):
         for item in inputs:
             if not isinstance(item, dict):
                 raise ValueError(f"invalid input for {name}")
-            if set(item) == {"node"}:
-                if not isinstance(item["node"], str) or item["node"] not in nodes:
+            if set(item) in ({"node"}, {"node", "kind"}):
+                if (not isinstance(item["node"], str) or item["node"] not in nodes
+                        or ("kind" in item and item["kind"] != "generated")):
                     raise ValueError(f"unknown dependency for {name}")
-            elif (set(item) == {"path", "sha256"}
+            elif (set(item) in ({"path", "sha256"}, {"path", "sha256", "kind"})
                   and isinstance(item["path"], str) and item["path"]
                   and isinstance(item["sha256"], str)
-                  and re.fullmatch(r"[0-9a-f]{64}", item["sha256"])):
+                  and re.fullmatch(r"[0-9a-f]{64}", item["sha256"])
+                  and ("kind" not in item or item["kind"] in INPUT_KINDS)):
                 pass
             else:
                 raise ValueError(f"invalid input for {name}: {item!r}")

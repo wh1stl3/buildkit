@@ -41,6 +41,15 @@ outputs of that dependency. Scripts and other files read by a command must be
 declared as inputs. Optional `toolchain` and `parameters` values participate
 in each action key, along with the executable digest and declared inputs.
 `bk check inputs --profile` checks the same node declarations and file pins.
+Node file inputs may additionally declare `kind` as `source`, `patched-source`,
+`generated`, `external`, or `legacy`. Inputs can also be directories: their
+digest includes each entry's relative name, file content, mode and symlink
+target, without following symlinks. A `legacy` input is counted as historical
+even when its path does not contain `out/`; repeated paths count once. Existing
+untyped node profiles remain supported. Kinds do not establish provenance or
+prove that undeclared inputs are absent.
+Node dependencies can be marked `kind: generated`; other kinds are invalid for
+dependencies.
 
 The last declared node is the default target; `--to` selects a partial target
 and its ancestors, `--cache=off` disables cache reads and writes, and `--json`
