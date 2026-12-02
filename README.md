@@ -12,12 +12,19 @@ python3 -B -m bk check inputs --cache=empty --deny-history
 python3 -B -m bk check delivery --fixture=two-rounds
 python3 -B -m bk check reuse --fixture=two-boards-one-pin
 python3 -B -m bk check cache --cases=warm-hit,leaf-change,corrupt-hit,clear-rebuild
+python3 -B -m bk build --profile=tests/fixtures/profiles/boardA --to=bootimg
 ```
 
 The inputs check runs a clean fixture by default. `--deny-history` additionally
 runs a poisoned-history fixture and compares its outputs with the clean run;
 neither mode is operating-system-level isolation. Checks run subprocesses
 through the pipeline.
+
+The build command currently accepts fixture `profile.json` profiles and uses the
+fixture tool. It builds the final node by default; `--to` selects a partial
+target, `--cache=off` disables action-cache reads and writes, and `--json`
+emits machine-readable results. The working directory owns `.bk-cache/` and
+the atomic `out/current/` delivery.
 
 The pipeline hashes declared fixture inputs, tool script and upstream action
 keys. Cache hits are digest checked; corrupt entries stop the build. Delivery

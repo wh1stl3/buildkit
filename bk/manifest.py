@@ -5,10 +5,12 @@ _SHA = re.compile(r"[0-9a-f]{64}\Z")
 
 
 def validate(manifest):
-    if not isinstance(manifest, dict) or set(manifest) != {
-        "source_pin", "patches", "toolchain", "outputs", "inputs"
-    }:
-        raise ValueError("manifest must contain exactly the five required fields")
+    required = {"source_pin", "patches", "toolchain", "outputs", "inputs"}
+    if (not isinstance(manifest, dict)
+            or set(manifest) not in (required, required | {"partial"})):
+        raise ValueError("manifest must contain the required fields and optional partial")
+    if "partial" in manifest and not isinstance(manifest["partial"], bool):
+        raise ValueError("partial must be a boolean")
     if not isinstance(manifest["source_pin"], str) or not manifest["source_pin"]:
         raise ValueError("missing source pin")
     if not isinstance(manifest["toolchain"], dict) or not manifest["toolchain"]:

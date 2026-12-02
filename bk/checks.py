@@ -26,13 +26,15 @@ def require(condition, message):
         raise CheckFailure(message)
 
 
-def metadata(profile):
+def metadata(profile, nodes=None):
     config = json.loads((profile / "profile.json").read_text(encoding="utf-8"))
+    names = (config["inputs"].values() if nodes is None
+             else (config["inputs"][name] for name in nodes))
     return {
         "source_pin": config["source_pin"], "patches": [],
         "toolchain": {"name": "fixture", "sha256": digest(TOOL)},
         "inputs": [{"name": name, "sha256": digest(profile / name)}
-                   for name in sorted(config["inputs"].values())],
+                   for name in sorted(set(names))],
     }
 
 

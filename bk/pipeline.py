@@ -8,12 +8,15 @@ from .key import digest, key
 from .nodes import NODES
 
 
-def build(profile, tool, work, cache):
+def build(profile, tool, work, cache, to=None, cache_enabled=True):
     profile, tool, work = Path(profile), Path(tool), Path(work)
     config = json.loads((profile / "profile.json").read_text(encoding="utf-8"))
     work.mkdir(parents=True, exist_ok=True)
-    store = Cache(cache)
+    store = Cache(cache) if cache_enabled else None
     nodes = {node.name: node for node in NODES}
+    to = to or NODES[-1].name
+    if to not in nodes:
+        raise ValueError(f"unknown node: {to}")
     done, visiting, executed, keys = {}, set(), [], {}
 
     def visit(name):
@@ -36,15 +39,15 @@ def build(profile, tool, work, cache):
         }
         action = key(declaration)
         output = work / (name + ".bin")
-        if not store.get(action, output):
+        if store is None or not store.get(action, output):
             command = [sys.executable, "-B", str(tool), name, str(output),
                        str(source)] + [str(done[dep]) for dep in node.dependencies]
             subprocess.run(command, cwd=work, check=True, capture_output=True)
-            store.put(action, output)
+            if store is not None:
+                store.put(action, output)
             executed.append(name)
         keys[name], done[name] = action, output
         visiting.remove(name)
 
-    for node in NODES:
-        visit(node.name)
+    visit(to)
     return done, executed, keys

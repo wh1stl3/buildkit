@@ -1,7 +1,14 @@
 import argparse
+import json
+import subprocess
 import sys
+import tempfile
+from pathlib import Path
 
-from .checks import CheckFailure, run
+from .checks import CheckFailure, TOOL, metadata, run
+from .delivery import publish
+from .nodes import NODES
+from .pipeline import build
 
 
 def main(argv=None):
@@ -13,7 +20,37 @@ def main(argv=None):
     check.add_argument("--deny-history", action="store_true")
     check.add_argument("--fixture", choices=("two-rounds", "two-boards-one-pin"))
     check.add_argument("--cases")
+    command = sub.add_parser("build")
+    command.add_argument("--profile", required=True, type=Path)
+    command.add_argument("--to", choices=[node.name for node in NODES],
+                         default=NODES[-1].name)
+    command.add_argument("--cache", choices=("on", "off"), default="on")
+    command.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
+    if args.command == "build":
+        try:
+            profile = args.profile.resolve()
+            out = Path.cwd() / "out"
+            with tempfile.TemporaryDirectory(prefix="bk-build-") as tmp:
+                outputs, executed, _ = build(
+                    profile, TOOL, Path(tmp), Path.cwd() / ".bk-cache",
+                    to=args.to, cache_enabled=args.cache == "on")
+                partial = args.to != NODES[-1].name
+                publish(out, outputs, {**metadata(profile, outputs), "partial": partial})
+            result = {"executed": executed,
+                      "reused": [name for name in outputs if name not in executed],
+                      "manifest": str(out / "current" / "manifest.json"),
+                      "partial": partial}
+        except (OSError, RuntimeError, ValueError, KeyError,
+                subprocess.CalledProcessError) as exc:
+            print(f"FAIL build: {exc}", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps(result))
+        else:
+            for name, value in result.items():
+                print(f"{name}={value if name == 'manifest' else json.dumps(value)}")
+        return 0
     expected = {
         "inputs": (args.cache == "empty"
                    and args.fixture is None and args.cases is None),
