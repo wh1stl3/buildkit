@@ -15,7 +15,7 @@ def main(argv=None):
     check.add_argument("--cases")
     args = parser.parse_args(argv)
     expected = {
-        "inputs": (args.cache == "empty" and args.deny_history
+        "inputs": (args.cache == "empty"
                    and args.fixture is None and args.cases is None),
         "delivery": (args.fixture == "two-rounds" and args.cache is None
                      and not args.deny_history and args.cases is None),
@@ -28,7 +28,7 @@ def main(argv=None):
     if not expected[args.name]:
         parser.error("invalid options for check " + args.name)
     try:
-        run(args.name)
+        run(args.name, deny_history=args.deny_history)
     except (CheckFailure, OSError, RuntimeError, ValueError) as exc:
         print(f"FAIL {args.name}: {exc}", file=sys.stderr)
         return 1

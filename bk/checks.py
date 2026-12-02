@@ -1,3 +1,4 @@
+import hashlib
 import json
 import shutil
 import subprocess
@@ -46,12 +47,16 @@ def tree_digest(root):
             for p in sorted(root.rglob("*.py")) if p.is_file()]
 
 
-def inputs():
+def inputs(deny_history=False):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         profile = clone(root)
         results = []
-        for label in ("clean", "poisoned"):
+        old_content = b'{"format":"fixture-kernel-v1","payload":"old"}'
+        old_digest = hashlib.sha256(old_content).hexdigest()
+        require(old_digest != digest(profile / "definition.txt"),
+                "poisoned kernel is not distinct")
+        for label in (("clean", "poisoned") if deny_history else ("clean",)):
             area = root / label
             area.mkdir()
             if label == "poisoned":
@@ -59,20 +64,18 @@ def inputs():
                                 area / "work" / "out" / "previous"):
                     history.mkdir(parents=True)
                     old = history / "kernel.macho"
-                    old.write_text('{"format":"fixture-kernel-v1","payload":"old"}',
-                                   encoding="utf-8")
-                require(digest(old) != digest(profile / "definition.txt"),
-                        "poisoned kernel is not distinct")
+                    old.write_bytes(old_content)
             outputs, executed, _ = build(profile, TOOL, area / "work", area / "cache")
             require(len(executed) == len(NODES), label + " did not execute all nodes")
             definition = json.loads(outputs["definition"].read_text(encoding="utf-8"))
             require(definition["inputs"][0] == digest(profile / "definition.txt"),
                     label + " did not use declared kernel")
-            if label == "poisoned":
-                require(digest(old) not in definition["inputs"], "used historical kernel")
+            require(old_digest not in definition["inputs"], label + " used historical kernel")
             results.append({name: digest(path) for name, path in outputs.items()})
-        require(results[0] == results[1], "history changed outputs")
-        print("inputs: clean and poisoned builds identical; all nodes executed")
+        print("inputs: clean build completed; historical kernel absent")
+        if deny_history:
+            require(results[0] == results[1], "history changed outputs")
+            print("inputs: poisoned build identical; historical kernel absent")
 
 
 def delivery():
@@ -174,5 +177,8 @@ def cache():
         print("cache clear-rebuild: all nodes rebuilt; delivery matches")
 
 
-def run(name):
-    {"inputs": inputs, "delivery": delivery, "reuse": reuse, "cache": cache}[name]()
+def run(name, deny_history=False):
+    if name == "inputs":
+        inputs(deny_history)
+    else:
+        {"delivery": delivery, "reuse": reuse, "cache": cache}[name]()

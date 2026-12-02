@@ -18,3 +18,10 @@ class CheckTests(unittest.TestCase):
         with self.assertRaises(SystemExit) as error:
             main(["check", "cache", "--cases=wrong"])
         self.assertEqual(error.exception.code, 2)
+
+    def test_deny_history_controls_poisoned_round(self):
+        for options, expected in (([], 1), (["--deny-history"], 2)):
+            with self.subTest(options=options), patch(
+                    "bk.checks.build", wraps=checks.build) as build:
+                self.assertEqual(main(["check", "inputs", "--cache=empty"] + options), 0)
+                self.assertEqual(build.call_count, expected)

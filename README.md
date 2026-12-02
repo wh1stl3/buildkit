@@ -14,8 +14,10 @@ python3 -B -m bk check reuse --fixture=two-boards-one-pin
 python3 -B -m bk check cache --cases=warm-hit,leaf-change,corrupt-hit,clear-rebuild
 ```
 
-`--deny-history` checks declared inputs and the results of a poisoned-history
-fixture; it is not operating-system-level isolation.
+The inputs check runs a clean fixture by default. `--deny-history` additionally
+runs a poisoned-history fixture and compares its outputs with the clean run;
+neither mode is operating-system-level isolation. Checks run subprocesses
+through the pipeline.
 
 The pipeline hashes declared fixture inputs, tool script and upstream action
 keys. Cache hits are digest checked; corrupt entries stop the build. Delivery
