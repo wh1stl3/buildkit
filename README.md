@@ -78,3 +78,9 @@ fixture cache hits still report corruption as an error. Delivery
 uses a verified suite directory and an atomically replaced `out/current`
 symlink. This is a single-writer mechanism; it is not an authentication or
 concurrency protocol. Previous skeletons are retained under `archive/`.
+
+For a kernel node, a profile may cache only the native and prelinked images
+when those are the only downstream inputs. Object directories are then not
+recoverable from a cache hit: a later relink or changed input requires the
+recipe to rebuild its objects. This is an explicit space-versus-rebuild-time
+choice, not evidence that the recipe's declared inputs are complete.
