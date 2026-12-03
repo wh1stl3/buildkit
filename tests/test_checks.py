@@ -1,6 +1,7 @@
 import hashlib
 import io
 import json
+import shutil
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -32,6 +33,96 @@ class CheckTests(unittest.TestCase):
                     "bk.checks.build", wraps=checks.build) as build:
                 self.assertEqual(main(["check", "inputs", "--cache=empty"] + options), 0)
                 self.assertEqual(build.call_count, expected)
+
+    def reuse_fixture(self, tmp):
+        root = Path(tmp)
+        shutil.copytree(checks.ROOT / "bk", root / "bk",
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        shutil.copytree(checks.FIXTURES, root / "fixtures",
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        return root, root / "fixtures" / "profiles"
+
+    def test_reuse_runs_distinct_board_glue_with_board_patches(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, profiles = self.reuse_fixture(tmp)
+            board_a, board_b = profiles / "boardA", profiles / "boardB"
+            (board_a / "board.inc").write_text("board A\n")
+            (board_b / "board.patch").write_text("board B\n")
+            (board_b / "another_glue.py").write_text("value = 'board B'\n")
+            for source in board_a.glob("*.txt"):
+                shutil.copyfile(source, board_b / source.name)
+            self.assertNotEqual((board_a / "glue.py").read_bytes(),
+                                (board_b / "glue.py").read_bytes())
+            with patch.object(checks, "ROOT", root), patch.object(checks, "PROFILES", profiles), \
+                    patch("bk.checks.build", wraps=checks.build) as build:
+                checks.reuse()
+            self.assertEqual([call.args[1] for call in build.call_args_list],
+                             [board_a / "glue.py", board_b / "glue.py"])
+
+    def test_reuse_rejects_pin_or_mechanism_changes(self):
+        for change in ("pin", "modified", "added", "deleted"):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as tmp:
+                root, profiles = self.reuse_fixture(tmp)
+                if change == "pin":
+                    profile = profiles / "boardB" / "reuse.json"
+                    config = json.loads(profile.read_text())
+                    config["mechanism_pin"] = "0" * 64
+                    profile.write_text(json.dumps(config))
+                elif change == "modified":
+                    (root / "bk" / "pipeline.py").write_text("modified")
+                elif change == "added":
+                    (root / "bk" / "extra.inc").write_text("new shared source")
+                else:
+                    (root / "bk" / "pipeline.py").unlink()
+                with patch.object(checks, "ROOT", root), patch.object(checks, "PROFILES", profiles):
+                    with self.assertRaisesRegex(checks.CheckFailure, "pin mismatch"):
+                        checks.reuse()
+
+    def test_reuse_rejects_copied_mechanism(self):
+        for kind in ("directory", "file"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                root, profiles = self.reuse_fixture(tmp)
+                board = profiles / "boardA"
+                if kind == "directory":
+                    copied = board / "vendor" / "renamed"
+                    shutil.copytree(root / "bk", copied)
+                    for path in copied.glob("*.py"):
+                        path.write_bytes(path.read_bytes() + b"\n# modified\n")
+                else:
+                    shutil.copyfile(root / "bk" / "pipeline.py", board / "copied.py")
+                with patch.object(checks, "ROOT", root), patch.object(checks, "PROFILES", profiles):
+                    with self.assertRaisesRegex(checks.CheckFailure, "copies mechanism"):
+                        checks.reuse()
+
+    def test_reuse_rejects_other_board_inputs_and_glue(self):
+        for field in ("input", "glue"):
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as tmp:
+                root, profiles = self.reuse_fixture(tmp)
+                profile = profiles / "boardB" / "reuse.json"
+                config = json.loads(profile.read_text())
+                if field == "input":
+                    config["inputs"]["prepare"] = "../boardA/prepare.txt"
+                else:
+                    config["glue"] = "../boardA/glue.py"
+                profile.write_text(json.dumps(config))
+                with patch.object(checks, "ROOT", root), patch.object(checks, "PROFILES", profiles):
+                    with self.assertRaisesRegex(checks.CheckFailure, "borrows assets"):
+                        checks.reuse()
+
+    def test_reuse_rejects_mechanism_change_during_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, profiles = self.reuse_fixture(tmp)
+            original_build = checks.build
+
+            def change_mechanism(*args, **kwargs):
+                result = original_build(*args, **kwargs)
+                (root / "bk" / "pipeline.py").write_text("modified")
+                return result
+
+            with patch.object(checks, "ROOT", root), patch.object(checks, "PROFILES", profiles), \
+                    patch("bk.checks.build", side_effect=change_mechanism):
+                with self.assertRaisesRegex(checks.CheckFailure, "shared code changed"):
+                    checks.reuse()
 
     def test_profile_inputs(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -136,3 +227,29 @@ class CheckTests(unittest.TestCase):
                 (source / "one").write_text("first")
                 (source / "two").write_text("added")
                 self.assertEqual(main(["check", "inputs", "--profile", str(profile)]), 1)
+
+    def test_unpinned_inputs_require_source_kind_and_exist(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source"
+            source.write_text("first")
+            item = {"path": "source", "kind": "source"}
+            node = {"command": ["true"], "inputs": [item],
+                    "outputs": ["{out}/result"]}
+            profile = root / "profile.json"
+
+            def run():
+                profile.write_text(json.dumps({"nodes": {"definition": node}}))
+                with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    return main(["check", "inputs", "--profile", str(profile)])
+
+            self.assertEqual(run(), 0)
+            source.write_text("changed")
+            self.assertEqual(run(), 0)
+            item["kind"] = "patched-source"
+            self.assertEqual(run(), 0)
+            item["kind"] = "external"
+            self.assertEqual(run(), 1)
+            item["kind"] = "source"
+            source.unlink()
+            self.assertEqual(run(), 1)

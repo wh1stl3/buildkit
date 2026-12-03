@@ -38,16 +38,13 @@ def main(argv=None):
                 work_root = Path.cwd() / ".bk-work"
                 work_root.mkdir(exist_ok=True)
                 tmp = tempfile.mkdtemp(prefix="build-", dir=work_root)
+                inputs = []
                 outputs, executed, _ = build(
                     profile, TOOL, Path(tmp), Path.cwd() / ".bk-cache",
-                    to=target, cache_enabled=args.cache == "on")
+                    to=target, cache_enabled=args.cache == "on", input_records=inputs)
                 partial = target != next(reversed(nodes))
                 files = {f"{name}-{index}": path for name, paths in outputs.items()
                          for index, path in enumerate(paths)}
-                inputs = [{"name": f"{name}-{index}", "sha256": item["sha256"]}
-                          for name in outputs
-                          for index, item in enumerate(nodes[name]["inputs"])
-                          if "path" in item]
                 info = {"source_pin": str(profile_path), "patches": [],
                         "toolchain": {"identifier": config.get("toolchain", "host")},
                         "inputs": inputs, "partial": partial}

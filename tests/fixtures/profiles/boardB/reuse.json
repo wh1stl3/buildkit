@@ -1,0 +1,1 @@
+{"source_pin":"fixture-source-v1","mechanism_pin":"e7ce9dc4c7ba36c65f60d327caf9a5eccd8b3127884b74ea4d4aed19c8714946","glue":"glue.py","inputs":{"prepare":"prepare.txt","definition":"definition.txt","payload":"payload.txt","firmware":"firmware.txt","bootimg":"bootimg.txt"}}

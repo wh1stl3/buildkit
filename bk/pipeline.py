@@ -11,11 +11,11 @@ from .key import digest, input_digest, key
 from .nodes import NODES, load_profile
 
 
-def build(profile, tool, work, cache, to=None, cache_enabled=True):
+def build(profile, tool, work, cache, to=None, cache_enabled=True, input_records=None):
     profile, tool, work = Path(profile), Path(tool), Path(work)
     profile_path, config = load_profile(profile)
     if "nodes" in config:
-        return build_nodes(profile_path, config, work, cache, to, cache_enabled)
+        return build_nodes(profile_path, config, work, cache, to, cache_enabled, input_records)
     profile = profile_path.parent
     work.mkdir(parents=True, exist_ok=True)
     store = Cache(cache) if cache_enabled else None
@@ -59,7 +59,7 @@ def build(profile, tool, work, cache, to=None, cache_enabled=True):
     return done, executed, keys
 
 
-def build_nodes(profile, config, work, cache, to, cache_enabled):
+def build_nodes(profile, config, work, cache, to, cache_enabled, input_records=None):
     nodes = config["nodes"]
     to = to or next(reversed(nodes))
     if to not in nodes:
@@ -78,14 +78,16 @@ def build_nodes(profile, config, work, cache, to, cache_enabled):
         for dep in dependencies:
             visit(dep)
         inputs = []
-        for item in node["inputs"]:
+        for index, item in enumerate(node["inputs"]):
             if "path" in item:
                 path = (root / item["path"]).resolve()
                 actual = input_digest(path)
-                if actual != item["sha256"]:
+                if "sha256" in item and actual != item["sha256"]:
                     raise ValueError(f"input mismatch for {name}: {item['path']}")
                 inputs.append({"path": str(path), "sha256": actual,
                                **({"kind": item["kind"]} if "kind" in item else {})})
+                if input_records is not None:
+                    input_records.append({"name": f"{name}-{index}", "sha256": actual})
             else:
                 inputs.append({"node": item["node"], "key": keys[item["node"]],
                                "outputs": [digest(p) for p in done[item["node"]]],

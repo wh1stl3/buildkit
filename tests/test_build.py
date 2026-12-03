@@ -14,6 +14,69 @@ from bk.pipeline import build
 
 
 class BuildTests(unittest.TestCase):
+    def test_unpinned_source_rebuilds_only_affected_node(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "definition.json"
+            source.write_text('{"format":"fixture-kernel-v1","payload":"first"}')
+            other = root / "other"
+            other.write_text("other")
+            directory = root / "patches"
+            directory.mkdir()
+            (directory / "one.patch").write_text("first")
+            tool = ROOT / "tests" / "fixtures" / "fake_tool.py"
+            pin = lambda path: {"path": str(path), "sha256": digest(path)}
+            nodes = {
+                "other": {"command": [sys.executable, "-B", str(tool), "other",
+                                      "{out}/result", str(other)],
+                          "inputs": [pin(tool), pin(other)],
+                          "outputs": ["{out}/result"]},
+                "definition": {
+                    "command": [sys.executable, "-B", str(tool), "definition",
+                                "{out}/result", str(source), "{node:other}"],
+                    "inputs": [pin(tool), {"path": str(source), "kind": "source"},
+                               {"path": str(directory), "kind": "patched-source"},
+                               {"node": "other", "kind": "generated"}],
+                    "outputs": ["{out}/result"]},
+            }
+            profile = root / "profile.json"
+            profile.write_text(json.dumps({"nodes": nodes}), encoding="utf-8")
+            env = {**os.environ, "PYTHONPATH": str(ROOT)}
+            command = [sys.executable, "-B", "-m", "bk", "build",
+                       "--profile", str(profile), "--to=definition", "--json"]
+
+            def run():
+                result = subprocess.run(command, cwd=root, env=env, text=True,
+                                        capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return json.loads(result.stdout), verify(root / "out" / "current")
+
+            first, manifest = run()
+            self.assertEqual(first["executed"], ["other", "definition"])
+            self.assertEqual(first["reused"], [])
+            inputs = {item["name"]: item["sha256"] for item in manifest["inputs"]}
+            self.assertEqual(inputs["definition-1"], digest(source))
+            warm, _ = run()
+            self.assertEqual(warm["executed"], [])
+            self.assertEqual(warm["reused"], ["other", "definition"])
+
+            source.write_text('{"format":"fixture-kernel-v1","payload":"changed"}')
+            changed, manifest = run()
+            self.assertEqual(changed["executed"], ["definition"])
+            self.assertEqual(changed["reused"], ["other"])
+            inputs = {item["name"]: item["sha256"] for item in manifest["inputs"]}
+            self.assertEqual(inputs["definition-1"], digest(source))
+            (directory / "two.patch").write_text("second")
+            changed, _ = run()
+            self.assertEqual(changed["executed"], ["definition"])
+            self.assertEqual(changed["reused"], ["other"])
+
+            other.write_text("pinned input changed")
+            failed = subprocess.run(command, cwd=root, env=env, text=True,
+                                    capture_output=True)
+            self.assertEqual(failed.returncode, 1)
+            self.assertIn("input mismatch for other", failed.stderr)
+
     def test_profile_nodes_build_cache_and_failures(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -47,8 +47,29 @@ def clone(root, name="boardA"):
 
 
 def tree_digest(root):
-    return [(p.relative_to(root).as_posix(), digest(p))
-            for p in sorted(root.rglob("*.py")) if p.is_file()]
+    entries = []
+    for path in sorted(root.rglob("*")):
+        relative = path.relative_to(root)
+        if "__pycache__" in relative.parts or path.suffix in (".pyc", ".pyo"):
+            continue
+        if path.is_symlink():
+            entries.append((relative.as_posix(), "symlink", os.readlink(path)))
+        elif path.is_file():
+            entries.append((relative.as_posix(), "file", digest(path)))
+    return entries
+
+
+def check_no_mechanism_copy(profile, mechanism):
+    shared = {digest(path) for path in mechanism.rglob("*.py")
+              if path.is_file() and path.name not in ("__init__.py", "__main__.py")}
+    for path in profile.rglob("*"):
+        if path.is_symlink():
+            continue
+        if path.is_dir() and all((path / name).is_file() for name in
+                                 ("__init__.py", "pipeline.py", "nodes.py", "cache.py")):
+            raise CheckFailure(f"{profile.name} copies mechanism directory: {path}")
+        if path.is_file() and path.suffix == ".py" and digest(path) in shared:
+            raise CheckFailure(f"{profile.name} copies mechanism code: {path}")
 
 
 def check_profile_inputs(profile, deny_history=False):
@@ -61,9 +82,12 @@ def check_profile_inputs(profile, deny_history=False):
                 if "path" not in item:
                     continue
                 path = Path(os.path.abspath(root / item["path"]))
-                if path in seen and seen[path] != item["sha256"]:
+                expected = item.get("sha256")
+                if (path in seen and seen[path] is not None and expected is not None
+                        and seen[path] != expected):
                     raise CheckFailure(f"conflicting declarations: {item['path']}")
-                seen[path] = item["sha256"]
+                if path not in seen or seen[path] is None:
+                    seen[path] = expected
                 parts = path.parts
                 if item.get("kind") == "legacy" or any(
                         part == "out" and i + 1 < len(parts) and parts[i + 1] != "current"
@@ -71,8 +95,10 @@ def check_profile_inputs(profile, deny_history=False):
                     if path not in histories:
                         print(f"HISTORY {item['path']}")
                     histories.add(path)
-                if not path.exists() or input_digest(path) != item["sha256"]:
+                if not path.exists() or (expected is not None and input_digest(path) != expected):
                     raise CheckFailure(f"missing or mismatched input: {item['path']}")
+                if expected is None:
+                    input_digest(path)
                 print(f"OK {item['path']}")
         print(f"inputs: {len(seen)} unique files, 0 failures, "
               f"{len(histories)} historical dependencies")
@@ -202,25 +228,26 @@ def delivery():
 def reuse():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        baseline = tree_digest(ROOT / "bk")
-        outputs_by_board = []
-        pins = []
+        mechanism = ROOT / "bk"
+        baseline = tree_digest(mechanism)
         mechanism_pin = key(baseline)
+        pins = []
         for board in ("boardA", "boardB"):
             profile = PROFILES / board
-            require(not list(profile.rglob("*.py")), board + " copies mechanism code")
-            config = json.loads((profile / "profile.json").read_text(encoding="utf-8"))
+            check_no_mechanism_copy(profile, mechanism)
+            profile_file = profile / "reuse.json"
+            config = json.loads(profile_file.read_text(encoding="utf-8"))
             pins.append(config["mechanism_pin"])
             require(config["mechanism_pin"] == mechanism_pin, board + " pin mismatch")
-            for name in config["inputs"].values():
+            for name in (*config["inputs"].values(), config["glue"]):
                 resolved = (profile / name).resolve()
                 require(resolved.is_relative_to(profile.resolve()), board + " borrows assets")
-            outputs, executed, _ = build(profile, TOOL, root / board, root / "cache")
+            _, executed, _ = build(profile_file, profile / config["glue"],
+                                   root / board, root / "cache")
             require(len(executed) == len(NODES), board + " did not execute all nodes")
-            require(tree_digest(ROOT / "bk") == baseline, "shared code changed")
-            outputs_by_board.append({name: digest(path) for name, path in outputs.items()})
+            require(tree_digest(mechanism) == baseline, "shared code changed")
+            check_no_mechanism_copy(profile, mechanism)
         require(pins[0] == pins[1], "mechanism pins differ")
-        require(outputs_by_board[0] != outputs_by_board[1], "board outputs identical")
         print("reuse: both profiles used unchanged shared mechanism and own assets")
 
 

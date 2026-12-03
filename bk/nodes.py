@@ -59,11 +59,14 @@ def load_profile(path):
                 if (not isinstance(item["node"], str) or item["node"] not in nodes
                         or ("kind" in item and item["kind"] != "generated")):
                     raise ValueError(f"unknown dependency for {name}")
-            elif (set(item) in ({"path", "sha256"}, {"path", "sha256", "kind"})
+            elif (set(item) in ({"path", "sha256"}, {"path", "sha256", "kind"},
+                                {"path", "kind"})
                   and isinstance(item["path"], str) and item["path"]
-                  and isinstance(item["sha256"], str)
-                  and re.fullmatch(r"[0-9a-f]{64}", item["sha256"])
-                  and ("kind" not in item or item["kind"] in INPUT_KINDS)):
+                  and ("kind" not in item or item["kind"] in INPUT_KINDS)
+                  and (("sha256" in item and isinstance(item["sha256"], str)
+                        and re.fullmatch(r"[0-9a-f]{64}", item["sha256"]))
+                       or ("sha256" not in item
+                           and item["kind"] in {"source", "patched-source"}))):
                 pass
             else:
                 raise ValueError(f"invalid input for {name}: {item!r}")
