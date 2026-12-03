@@ -20,6 +20,16 @@ runs a poisoned-history fixture and compares its outputs with the clean run;
 neither mode is operating-system-level isolation. Checks run subprocesses
 through the pipeline.
 
+New boards may use their own profiles, capability declarations, tool
+registrations, glue scripts wrapping board commands, board patches, and `.inc`
+files. Modifying or copying the shared buildkit, adding board-name branches or
+absolute paths to shared code, and borrowing another board's assets are forks,
+not board adaptations. `bk check reuse --fixture=two-boards-one-pin` builds two
+fixture boards with separate glue using the same pinned shared source-tree
+digest, checks that digest before and after each build, and rejects detected
+copies of shared code and declared cross-board inputs. It does not audit real
+device repositories or prove the absence of undeclared reads by glue scripts.
+
 `bk check inputs --profile=path/to/profile.json [--cache=empty] [--deny-history]`
 checks declarations without building or consulting a cache. The profile contains
 `root` (relative to the profile file) and a nonempty `inputs` array. Each entry
@@ -50,6 +60,13 @@ untyped node profiles remain supported. Kinds do not establish provenance or
 prove that undeclared inputs are absent.
 Node dependencies can be marked `kind: generated`; other kinds are invalid for
 dependencies.
+For changing board sources, a node can instead declare
+`{"path": "...", "kind": "source"}` or `kind: "patched-source"` without a
+`sha256`. The current file or directory digest enters the action key and the
+delivery manifest on each build. Declared pins are still enforced, and other
+input kinds must remain pinned. All files actually consumed must still be
+declared; hashing a partial input list does not establish a safe cache key.
+Inputs must remain unchanged while a node is running.
 
 The last declared node is the default target; `--to` selects a partial target
 and its ancestors, `--cache=off` disables cache reads and writes, and `--json`
