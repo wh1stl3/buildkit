@@ -1,3 +1,5 @@
+import hashlib
+import io
 import json
 import os
 import shutil
@@ -5,16 +7,94 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
 from bk.checks import PROFILES, ROOT
+from bk.cli import main
 from bk.delivery import verify
-from bk.key import digest
+from bk.key import digest, input_digest
 from bk.pipeline import build, logical_environment
 
 
 class BuildTests(unittest.TestCase):
+    def assert_external_nonfile_rejected(self, root, source, sha):
+        profile = root / "profile.json"
+        item = {"path": str(source), "sha256": sha, "origin": "external-input",
+                "provenance": {"source": "image", "generation": "VM",
+                               "irreproducible": "VM state"}}
+        node = {"command": [sys.executable, "-c", "pass"], "inputs": [item],
+                "outputs": ["{out}/result"]}
+        with mock.patch("bk.nodes.digest", side_effect=AssertionError("external digest called")) as file_hash, \
+                mock.patch("bk.checks.input_digest", side_effect=AssertionError("check digest called")) as check_hash, \
+                mock.patch("bk.checks.digest", side_effect=AssertionError("legacy digest called")) as legacy_hash, \
+                mock.patch("bk.pipeline.input_digest", side_effect=AssertionError("build digest called")) as build_hash:
+            for style in ("node", "inventory"):
+                with self.subTest(style=style):
+                    config = ({"nodes": {"payload": node}} if style == "node"
+                              else {"root": ".", "inputs": [{**item, "bytes": 0}]})
+                    profile.write_text(json.dumps(config))
+                    output = io.StringIO()
+                    with redirect_stdout(output), redirect_stderr(output):
+                        result = main(["check", "inputs", "--profile", str(profile)])
+                    self.assertEqual(result, 1, output.getvalue())
+                    self.assertIn("external input is not a file", output.getvalue())
+            profile.write_text(json.dumps({"nodes": {"payload": node}}))
+            with self.assertRaisesRegex(ValueError, "external input is not a file"):
+                build(profile, "", root / "work", root / "cache", cache_enabled=False)
+            file_hash.assert_not_called()
+            check_hash.assert_not_called()
+            legacy_hash.assert_not_called()
+            build_hash.assert_not_called()
+
+    def test_external_directory_rejected_before_hash_in_check_and_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "directory"
+            source.mkdir()
+            (source / "member").write_text("content")
+            self.assert_external_nonfile_rejected(root, source, input_digest(source))
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "requires FIFO support")
+    def test_external_fifo_rejected_before_hash_in_check_and_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "fifo"
+            os.mkfifo(source)
+            self.assert_external_nonfile_rejected(root, source, "0" * 64)
+
+    def test_external_symlink_dotdot_build_uses_resolved_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "out" / "old"
+            (source / "nested").mkdir(parents=True)
+            (source / "input").write_bytes(b"good")
+            (root / "input").write_bytes(b"evil")
+            try:
+                (root / "alias").symlink_to(source / "nested", target_is_directory=True)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"directory symlinks unavailable: {exc}")
+            resolved = (root / "alias" / ".." / "input").resolve()
+            if os.name != "nt":
+                self.assertEqual(resolved, (source / "input").resolve())
+            sha = hashlib.sha256(resolved.read_bytes()).hexdigest()
+            item = {"path": "alias/../input", "sha256": sha, "origin": "external-input",
+                    "provenance": {"source": "image", "generation": "VM",
+                                   "irreproducible": "VM state"}}
+            node = {"command": [sys.executable, "-c",
+                                "import pathlib,sys;pathlib.Path(sys.argv[1]).write_text('ok')",
+                                "{out}/result"],
+                    "inputs": [item], "outputs": ["{out}/result"]}
+            profile = root / "profile.json"
+            profile.write_text(json.dumps({"nodes": {"payload": node}}))
+            records = []
+            result, executed, _ = build(profile, "", root / "work", root / "cache",
+                                         cache_enabled=False, input_records=records)
+            self.assertEqual(executed, ["payload"])
+            self.assertEqual(result["payload"][0].read_text(), "ok")
+            self.assertEqual(records, [{"name": "payload-0", "sha256": sha}])
+
     def test_logical_git_config_sorting_and_path_boundaries(self):
         def normalized(work):
             out = work / "node"

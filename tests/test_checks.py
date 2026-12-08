@@ -1,6 +1,8 @@
 import hashlib
 import io
 import json
+import ntpath
+import os
 import shutil
 import tempfile
 import unittest
@@ -179,6 +181,249 @@ class CheckTests(unittest.TestCase):
             with redirect_stdout(output), redirect_stderr(output):
                 self.assertEqual(main(["check", "inputs", "--profile", str(profile)]), 1)
             self.assertNotIn("OK out/current/file", output.getvalue())
+
+    def test_external_input_requires_declaration_hash_and_provenance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "out" / "old" / "input"
+            source.parent.mkdir(parents=True)
+            source.write_bytes(b"good")
+            profile = root / "profile.json"
+            provenance = {"source": "external image", "generation": "VM",
+                          "irreproducible": "VM state is not a declared input"}
+            item = {"path": "out/old/input", "sha256": hashlib.sha256(b"good").hexdigest(),
+                    "origin": "external-input", "provenance": provenance}
+            cases = [
+                ("declared", item, 0),
+                ("undeclared", {k: v for k, v in item.items()
+                                if k not in ("origin", "provenance")}, 1),
+                ("mismatch", {**item, "sha256": "0" * 64}, 1),
+                ("missing-hash", {k: v for k, v in item.items() if k != "sha256"}, 1),
+                ("empty-provenance", {**item, "provenance": {}}, 1),
+                ("whitespace-provenance", {**item, "provenance": {
+                    **provenance, "source": "  "}}, 1),
+                ("misspelled-provenance", {**item, "provenance": {
+                    "source": "image", "generation": "VM", "irreproducable": "VM state"}}, 1),
+                ("misspelled-origin", {**item, "origin": "external-inpt"}, 1),
+                ("misspelled-origin-field", {**{k: v for k, v in item.items() if k != "origin"},
+                                             "orign": "external-input"}, 1),
+                ("legacy-kind", {**item, "kind": "legacy"}, 1),
+                ("null-kind", {**item, "kind": None}, 1),
+            ]
+            for style in ("node", "inventory"):
+                for label, candidate, expected in cases:
+                    with self.subTest(style=style, case=label):
+                        if style == "node":
+                            config = {"nodes": {"payload": {"command": ["true"],
+                                      "inputs": [candidate], "outputs": ["{out}/result"]}}}
+                        else:
+                            config = {"root": ".", "inputs": [{**candidate, "bytes": 4}]}
+                        profile.write_text(json.dumps(config))
+                        output = io.StringIO()
+                        with redirect_stdout(output), redirect_stderr(output):
+                            result = main(["check", "inputs", "--profile", str(profile),
+                                           "--deny-history"])
+                        self.assertEqual(result, expected, output.getvalue())
+                        if label == "declared":
+                            self.assertIn("EXTERNAL out/old/input", output.getvalue())
+                            self.assertIn("0 historical dependencies", output.getvalue())
+                        elif label in ("undeclared", "mismatch"):
+                            self.assertIn("HISTORY out/old/input", output.getvalue())
+                        if label not in ("declared", "undeclared"):
+                            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                                self.assertEqual(main(["check", "inputs", "--profile",
+                                                       str(profile)]), 1)
+
+    def test_external_input_in_pinned_inventory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "out" / "old" / "input"
+            source.parent.mkdir(parents=True)
+            source.write_bytes(b"good")
+            item = {"path": "out/old/input", "bytes": 4,
+                    "sha256": hashlib.sha256(b"good").hexdigest(),
+                    "origin": "external-input", "provenance": {
+                        "source": "image", "generation": "VM", "irreproducible": "VM state"}}
+            inventory = root / "inventory.json"
+            inventory.write_text(json.dumps({"inputs": [item]}))
+            data = inventory.read_bytes()
+            profile = root / "profile.json"
+            profile.write_text(json.dumps({"root": ".", "inputs": [{
+                "inventory": "inventory.json", "bytes": len(data),
+                "sha256": hashlib.sha256(data).hexdigest()}]}))
+            output = io.StringIO()
+            with redirect_stdout(output), redirect_stderr(output):
+                self.assertEqual(main(["check", "inputs", "--profile", str(profile),
+                                       "--deny-history"]), 0)
+            self.assertIn("2 unique files, 0 failures, 0 historical dependencies",
+                          output.getvalue())
+            source.write_bytes(b"evil")
+            output = io.StringIO()
+            with redirect_stdout(output), redirect_stderr(output):
+                self.assertEqual(main(["check", "inputs", "--profile", str(profile),
+                                       "--deny-history"]), 1)
+            self.assertIn("HISTORY out/old/input", output.getvalue())
+            self.assertIn("mismatch: out/old/input", output.getvalue())
+
+    def test_external_input_does_not_exempt_unmarked_duplicates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "out" / "old" / "input"
+            source.parent.mkdir(parents=True)
+            source.write_bytes(b"good")
+            profile = root / "profile.json"
+            item = {"path": "out/old/input", "sha256": hashlib.sha256(b"good").hexdigest(),
+                    "origin": "external-input", "provenance": {
+                        "source": "image", "generation": "VM", "irreproducible": "VM state"}}
+            plain = {k: v for k, v in item.items() if k not in ("origin", "provenance")}
+            for style in ("node", "inventory"):
+                for items in ([item, plain], [plain, item]):
+                    with self.subTest(style=style, first=items[0]):
+                        if style == "node":
+                            config = {"nodes": {"payload": {"command": ["true"],
+                                      "inputs": items, "outputs": ["{out}/result"]}}}
+                        else:
+                            config = {"root": ".", "inputs": [{**entry, "bytes": 4}
+                                                              for entry in items]}
+                        profile.write_text(json.dumps(config))
+                        output = io.StringIO()
+                        with redirect_stdout(output), redirect_stderr(output):
+                            result = main(["check", "inputs", "--profile", str(profile),
+                                           "--deny-history"])
+                        self.assertEqual(result, 1, output.getvalue())
+                        self.assertIn("1 historical dependencies", output.getvalue())
+
+    def test_history_checks_declared_and_resolved_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old = root / "out" / "old"
+            safe = root / "safe"
+            (old / "nested").mkdir(parents=True)
+            safe.mkdir()
+            (old / "input").write_bytes(b"good")
+            (safe / "input").write_bytes(b"good")
+            (root / "input").write_bytes(b"evil")
+            try:
+                (root / "alias").symlink_to(old, target_is_directory=True)
+                (root / "nested-alias").symlink_to(old / "nested", target_is_directory=True)
+                (root / "out" / "current").symlink_to(old, target_is_directory=True)
+                (old / "from-safe").symlink_to(safe, target_is_directory=True)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"directory symlinks unavailable: {exc}")
+
+            profile = root / "profile.json"
+            paths = ("alias/input", "nested-alias/../input", "out/current/input",
+                     "out/old/from-safe/input", "out/old/../../safe/input")
+            provenance = {"source": "image", "generation": "VM", "irreproducible": "VM state"}
+            for style in ("node", "inventory"):
+                for name in paths:
+                    for external in (False, True):
+                        with self.subTest(style=style, path=name, external=external):
+                            resolved = (root / name).resolve()
+                            historical = (name != "nested-alias/../input"
+                                          or resolved == (old / "input").resolve())
+                            item = {"path": name,
+                                    "sha256": hashlib.sha256(resolved.read_bytes()).hexdigest()}
+                            if external:
+                                item.update(origin="external-input", provenance=provenance)
+                            if style == "node":
+                                config = {"nodes": {"payload": {"command": ["true"],
+                                          "inputs": [item], "outputs": ["{out}/result"]}}}
+                            else:
+                                config = {"root": ".", "inputs": [{**item, "bytes": 4}]}
+                            profile.write_text(json.dumps(config))
+                            output = io.StringIO()
+                            with redirect_stdout(output), redirect_stderr(output):
+                                result = main(["check", "inputs", "--profile", str(profile),
+                                               "--deny-history"])
+                            self.assertEqual(result, 1 if historical and not external else 0,
+                                             output.getvalue())
+                            if external:
+                                self.assertIn("EXTERNAL " + name, output.getvalue())
+                            elif historical:
+                                self.assertIn("HISTORY " + name, output.getvalue())
+                            else:
+                                self.assertNotIn("HISTORY ", output.getvalue())
+                            self.assertIn("OK " + name, output.getvalue())
+            config = {"source_trees": {"xnu": {"path": "out/old/from-safe"}},
+                      "nodes": {"headers": {"command": ["true"],
+                                "inputs": [{"tree": "xnu", "path": "input"}],
+                                "outputs": ["{out}/result"]}}}
+            profile.write_text(json.dumps(config))
+            output = io.StringIO()
+            with redirect_stdout(output), redirect_stderr(output):
+                result = main(["check", "inputs", "--profile", str(profile), "--deny-history"])
+            self.assertEqual(result, 1, output.getvalue())
+            self.assertIn("1 historical dependencies", output.getvalue())
+
+            external = {"path": "alias/input", "sha256": hashlib.sha256(b"good").hexdigest(),
+                        "origin": "external-input", "provenance": provenance}
+            plain = {"path": "out/old/input", "sha256": external["sha256"]}
+            for style in ("node", "inventory"):
+                for items in ([external, plain], [plain, external]):
+                    with self.subTest(style=style, first=items[0]["path"]):
+                        if style == "node":
+                            config = {"nodes": {"payload": {"command": ["true"],
+                                      "inputs": items, "outputs": ["{out}/result"]}}}
+                        else:
+                            config = {"root": ".", "inputs": [{**item, "bytes": 4}
+                                                              for item in items]}
+                        profile.write_text(json.dumps(config))
+                        output = io.StringIO()
+                        with redirect_stdout(output), redirect_stderr(output):
+                            result = main(["check", "inputs", "--profile", str(profile),
+                                           "--deny-history"])
+                        self.assertEqual(result, 1, output.getvalue())
+                        self.assertIn("1 unique files, 0 failures, 1 historical dependencies",
+                                      output.getvalue())
+
+    def test_history_uses_platform_case_semantics(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for directory in ("OLD", "CURRENT"):
+                source = root / "OUT" / directory / "input"
+                source.parent.mkdir(parents=True)
+                source.write_bytes(b"good")
+            profile = root / "profile.json"
+            windows_normcase = ntpath.normcase
+            for style in ("node", "inventory"):
+                for directory, expected in (("OLD", 1), ("CURRENT", 0)):
+                    with self.subTest(style=style, directory=directory):
+                        item = {"path": f"OUT/{directory}/input",
+                                "sha256": hashlib.sha256(b"good").hexdigest()}
+                        if style == "node":
+                            config = {"nodes": {"payload": {"command": ["true"],
+                                      "inputs": [item], "outputs": ["{out}/result"]}}}
+                        else:
+                            config = {"root": ".", "inputs": [{**item, "bytes": 4}]}
+                        profile.write_text(json.dumps(config))
+                        output = io.StringIO()
+                        with patch("bk.checks.os.path.normcase", new=windows_normcase), \
+                                redirect_stdout(output), redirect_stderr(output):
+                            result = main(["check", "inputs", "--profile", str(profile),
+                                           "--deny-history"])
+                        self.assertEqual(result, expected, output.getvalue())
+                        self.assertIn(f"{expected} historical dependencies", output.getvalue())
+            if os.name != "nt":
+                self.assertFalse(checks.historical_path(root / "OUT" / "OLD" / "input"))
+
+    def test_external_input_must_be_a_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "out" / "old" / "directory"
+            source.mkdir(parents=True)
+            item = {"path": "out/old/directory", "sha256": input_digest(source),
+                    "origin": "external-input", "provenance": {
+                        "source": "image", "generation": "VM", "irreproducible": "VM state"}}
+            profile = root / "profile.json"
+            profile.write_text(json.dumps({"nodes": {"payload": {"command": ["true"],
+                              "inputs": [item], "outputs": ["{out}/result"]}}}))
+            output = io.StringIO()
+            with redirect_stdout(output), redirect_stderr(output):
+                result = main(["check", "inputs", "--profile", str(profile), "--deny-history"])
+            self.assertEqual(result, 1)
+            self.assertIn("HISTORY out/old/directory", output.getvalue())
+            self.assertIn("external input is not a file", output.getvalue())
 
     def test_node_kinds_deny_legacy_and_deduplicate(self):
         with tempfile.TemporaryDirectory() as tmp:

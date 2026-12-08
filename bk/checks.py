@@ -10,7 +10,7 @@ from pathlib import Path
 from .cache import CacheCorrupt
 from .delivery import publish, verify
 from .key import digest, input_digest, key
-from .nodes import NODES, load_profile, tree_input
+from .nodes import NODES, external_file_digest, external_input, load_profile, tree_input
 from .pipeline import build
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -72,6 +72,15 @@ def check_no_mechanism_copy(profile, mechanism):
             raise CheckFailure(f"{profile.name} copies mechanism code: {path}")
 
 
+def historical_path(*paths):
+    for path in paths:
+        parts = tuple(os.path.normcase(part) for part in path.parts)
+        if any(part == "out" and i + 1 < len(parts) and parts[i + 1] != "current"
+               for i, part in enumerate(parts)):
+            return True
+    return False
+
+
 def check_profile_inputs(profile, deny_history=False):
     profile, config = load_profile(profile)
     if "nodes" in config:
@@ -82,6 +91,7 @@ def check_profile_inputs(profile, deny_history=False):
             for item in node["inputs"]:
                 if "tree" in item:
                     base, path, tree = tree_input(root, trees, item)
+                    declared = root / tree["path"] / item.get("path", ".")
                     if item["tree"] not in checked_trees:
                         if not base.is_dir():
                             raise CheckFailure(f"missing source tree: {item['tree']}")
@@ -92,24 +102,37 @@ def check_profile_inputs(profile, deny_history=False):
                     item = {"path": str(path), "kind": "source"}
                 elif "path" not in item:
                     continue
-                path = Path(os.path.abspath(root / item["path"]))
+                else:
+                    declared = root / item["path"]
+                    path = declared.resolve()
                 expected = item.get("sha256")
                 if (path in seen and seen[path] is not None and expected is not None
                         and seen[path] != expected):
                     raise CheckFailure(f"conflicting declarations: {item['path']}")
                 if path not in seen or seen[path] is None:
                     seen[path] = expected
-                parts = path.parts
-                if item.get("kind") == "legacy" or any(
-                        part == "out" and i + 1 < len(parts) and parts[i + 1] != "current"
-                        for i, part in enumerate(parts)):
+                external = external_input(item)
+                present = path.exists()
+                invalid_external = False
+                if external:
+                    try:
+                        actual = external_file_digest(path)
+                    except ValueError:
+                        actual, invalid_external = None, True
+                else:
+                    actual = input_digest(path) if present else None
+                approved = external and not invalid_external and actual == expected
+                if (item.get("kind") == "legacy"
+                        or historical_path(declared, path) and not approved):
                     if path not in histories:
                         print(f"HISTORY {item['path']}")
                     histories.add(path)
-                if not path.exists() or (expected is not None and input_digest(path) != expected):
+                if invalid_external:
+                    raise CheckFailure(f"external input is not a file: {item['path']}")
+                if not present or (expected is not None and actual != expected):
                     raise CheckFailure(f"missing or mismatched input: {item['path']}")
-                if expected is None:
-                    input_digest(path)
+                if external:
+                    print(f"EXTERNAL {item['path']}")
                 print(f"OK {item['path']}")
         print(f"inputs: {len(seen)} unique files, 0 failures, "
               f"{len(histories)} historical dependencies")
@@ -127,27 +150,41 @@ def check_profile_inputs(profile, deny_history=False):
                 or not re.fullmatch(r"[0-9a-f]{64}", sha)
                 or type(size) is not int or size < 0):
             raise CheckFailure(f"invalid input declaration: {entry!r}")
-        path = Path(os.path.abspath(root / name))
+        external = external_input(entry)
+        declared = root / name
+        path = declared.resolve()
         previous = seen.get(path)
+        actual_sha, actual_size = None, None
+        if external:
+            try:
+                actual_sha = external_file_digest(path)
+                actual_size = path.stat().st_size
+            except ValueError:
+                pass
+        approved = external and actual_size == size and actual_sha == sha
+        historical = historical_path(declared, path)
+        if (entry.get("kind") == "legacy" or historical and not approved) and path not in histories:
+            histories.add(path)
+            print(f"HISTORY {name}")
         if previous is not None:
             if previous != (sha, size):
                 failures.append(f"conflicting declarations: {name}")
             return path, previous == (sha, size) and path in valid_paths
         seen[path] = (sha, size)
-        parts = path.parts
-        if any(part == "out" and i + 1 < len(parts) and parts[i + 1] != "current"
-               for i, part in enumerate(parts)):
-            histories.add(path)
-            print(f"HISTORY {name}")
-        if not path.is_file():
+        if external and actual_sha is None:
+            failures.append(f"external input is not a file: {name}")
+        elif not external and not path.is_file():
             failures.append(f"missing file: {name}")
         else:
-            actual_size = path.stat().st_size
-            actual_sha = digest(path)
+            if not external:
+                actual_size = path.stat().st_size
+                actual_sha = digest(path)
             if actual_size != size or actual_sha != sha:
                 failures.append(f"mismatch: {name} (bytes {actual_size}/{size}, "
                                 f"sha256 {actual_sha}/{sha})")
             else:
+                if external:
+                    print(f"EXTERNAL {name}")
                 print(f"OK {name}")
                 valid_paths.add(path)
                 return path, True

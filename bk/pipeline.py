@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .cache import Cache
 from .key import digest, input_digest, key
-from .nodes import NODES, load_profile, tree_input
+from .nodes import NODES, external_file_digest, external_input, load_profile, tree_input
 
 
 def node_environment(work, root, name, inputs, out, options):
@@ -195,7 +195,8 @@ def build_nodes(profile, config, work, cache, to, cache_enabled, input_records=N
                     input_records.append({"name": f"{name}-{index}", "sha256": actual})
             elif "path" in item:
                 path = (root / item["path"]).resolve()
-                actual = input_digest(path)
+                actual = (external_file_digest(path) if external_input(item)
+                          else input_digest(path))
                 if "sha256" in item and actual != item["sha256"]:
                     raise ValueError(f"input mismatch for {name}: {item['path']}")
                 inputs.append({"path": str(path), "sha256": actual,

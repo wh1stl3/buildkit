@@ -37,8 +37,11 @@ has `path` or `inventory`, `sha256`, and `bytes`; paths are relative to `root`
 unless absolute. A pinned inventory JSON contains an `inputs` array of file
 declarations in the same root. Duplicate paths count once; conflicting pins
 fail. Paths beneath `out/<name>` other than `out/current` are reported as
-historical dependencies and fail only with `--deny-history`. This is a
-declaration check, not proof of a complete recipe or isolation from history.
+historical dependencies and fail with `--deny-history`, except for explicitly
+declared external inputs described below. This is a declaration check, not
+proof of a complete recipe or isolation from history.
+Both declared and resolved paths are considered: `out/current` is historical
+when its resolved target lies beneath a different `out/<name>`.
 
 Build accepts either the existing fixture profile or a JSON profile containing
 an ordered `nodes` object. Each node declares `command` as an argument array,
@@ -67,6 +70,20 @@ delivery manifest on each build. Declared pins are still enforced, and other
 input kinds must remain pinned. All files actually consumed must still be
 declared; hashing a partial input list does not establish a safe cache key.
 Inputs must remain unchanged while a node is running.
+
+An independently supplied file may declare `"origin": "external-input"` and
+`"provenance": {"source": "...", "generation": "...", "irreproducible": "..."}`.
+All three provenance values must be nonempty strings, the field names must match
+exactly, and the file's required SHA-256 pin must match its actual bytes.
+The optional node `kind` must be `external`; `legacy` cannot use the exemption.
+Only that declaration is exempt from the `out/<name>` history classification;
+an unmarked declaration of the same file remains historical. These fields also
+apply to files in legacy profile inventories, which still require `bytes`.
+Missing or malformed metadata, a missing file or a mismatched pin fails the check.
+The provenance is a declaration, not proof of its truth, input isolation or
+reproducibility; the file is not copied or moved by this mechanism.
+If an old build output is marked external with false provenance, a matching
+hash proves only that its contents are unchanged, not that it was produced independently.
 
 A profile may define `source_trees` as a mapping from names to
 `{"path": "...", "sha256": "..."}`; the SHA-256 is optional for a live

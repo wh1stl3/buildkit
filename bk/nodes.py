@@ -3,6 +3,8 @@ import json
 import re
 from pathlib import Path
 
+from .key import digest
+
 
 @dataclass(frozen=True)
 class Node:
@@ -20,6 +22,28 @@ NODES = (
 )
 
 INPUT_KINDS = frozenset({"source", "patched-source", "generated", "external", "legacy"})
+
+
+def external_input(item):
+    if "origin" not in item and "provenance" not in item:
+        return False
+    provenance = item.get("provenance")
+    if (item.get("origin") != "external-input"
+            or ("kind" in item and item["kind"] != "external")
+            or not isinstance(item.get("sha256"), str)
+            or not re.fullmatch(r"[0-9a-f]{64}", item["sha256"])
+            or not isinstance(provenance, dict)
+            or set(provenance) != {"source", "generation", "irreproducible"}
+            or any(not isinstance(value, str) or not value.strip()
+                   for value in provenance.values())):
+        raise ValueError(f"invalid external input: {item!r}")
+    return True
+
+
+def external_file_digest(path):
+    if not path.is_file():
+        raise ValueError(f"external input is not a file: {path}")
+    return digest(path)
 
 
 def tree_input(root, trees, item):
@@ -86,6 +110,7 @@ def load_profile(path):
         for item in inputs:
             if not isinstance(item, dict):
                 raise ValueError(f"invalid input for {name}")
+            external_input(item)
             if set(item) in ({"node"}, {"node", "kind"}):
                 if (not isinstance(item["node"], str) or item["node"] not in nodes
                         or ("kind" in item and item["kind"] != "generated")):
@@ -96,7 +121,9 @@ def load_profile(path):
                             or not item["path"] or Path(item["path"]).is_absolute()))):
                     raise ValueError(f"invalid tree input for {name}: {item!r}")
             elif (set(item) in ({"path", "sha256"}, {"path", "sha256", "kind"},
-                                {"path", "kind"})
+                                {"path", "kind"},
+                                {"path", "sha256", "origin", "provenance"},
+                                {"path", "sha256", "kind", "origin", "provenance"})
                   and isinstance(item["path"], str) and item["path"]
                   and ("kind" not in item or item["kind"] in INPUT_KINDS)
                   and (("sha256" in item and isinstance(item["sha256"], str)
