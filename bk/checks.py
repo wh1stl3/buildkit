@@ -10,7 +10,7 @@ from pathlib import Path
 from .cache import CacheCorrupt
 from .delivery import publish, verify
 from .key import digest, input_digest, key
-from .nodes import NODES, load_profile
+from .nodes import NODES, load_profile, tree_input
 from .pipeline import build
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -77,9 +77,20 @@ def check_profile_inputs(profile, deny_history=False):
     if "nodes" in config:
         root = (profile.parent / config.get("root", ".")).resolve()
         seen, histories = {}, set()
+        trees, checked_trees = config.get("source_trees", {}), {}
         for node in config["nodes"].values():
             for item in node["inputs"]:
-                if "path" not in item:
+                if "tree" in item:
+                    base, path, tree = tree_input(root, trees, item)
+                    if item["tree"] not in checked_trees:
+                        if not base.is_dir():
+                            raise CheckFailure(f"missing source tree: {item['tree']}")
+                        actual = input_digest(base)
+                        if "sha256" in tree and actual != tree["sha256"]:
+                            raise CheckFailure(f"source tree mismatch: {item['tree']}")
+                        checked_trees[item["tree"]] = actual
+                    item = {"path": str(path), "kind": "source"}
+                elif "path" not in item:
                     continue
                 path = Path(os.path.abspath(root / item["path"]))
                 expected = item.get("sha256")
@@ -289,6 +300,27 @@ def cache():
         publish(out, outputs, metadata(profile))
         require(verify(out / "current") == previous, "rebuild differs")
         print("cache clear-rebuild: all nodes rebuilt; delivery matches")
+        node_profile = root / "node-profile.json"
+        node_profile.write_text(json.dumps({"nodes": {"environment": {
+            "command": [os.sys.executable, "-c",
+                        "import os,pathlib,sys;pathlib.Path(sys.argv[1]).write_text(os.environ['TZ'])",
+                        "{out}/result"],
+            "inputs": [], "outputs": ["{out}/result"]}}}), encoding="utf-8")
+        first, executed, initial = build(node_profile, TOOL, root / "env-first", store,
+                                         environment={"env": {"TZ": "UTC"}})
+        require(executed == ["environment"], "environment build did not execute")
+        warm, executed, same = build(node_profile, TOOL, root / "env-warm", store,
+                                      environment={"env": {"TZ": "UTC"}})
+        require(not executed and initial == same, "environment warm hit failed")
+        changed, executed, different = build(node_profile, TOOL, root / "env-changed", store,
+                                              environment={"env": {"TZ": "GMT"}})
+        require(executed == ["environment"] and initial != different,
+                "environment change did not invalidate cache")
+        require(first["environment"][0].read_text() == "UTC"
+                and warm["environment"][0].read_text() == "UTC"
+                and changed["environment"][0].read_text() == "GMT",
+                "node environment was not applied")
+        print("cache environment-change: affected node rebuilt")
 
 
 def run(name, deny_history=False):

@@ -26,6 +26,8 @@ def main(argv=None):
     command.add_argument("--to")
     command.add_argument("--cache", choices=("on", "off"), default="on")
     command.add_argument("--json", action="store_true")
+    command.add_argument("--environment", type=Path)
+    command.add_argument("--work-root", type=Path)
     args = parser.parse_args(argv)
     if args.command == "build":
         try:
@@ -35,13 +37,16 @@ def main(argv=None):
             if "nodes" in config:
                 nodes = config["nodes"]
                 target = args.to or next(reversed(nodes))
-                work_root = Path.cwd() / ".bk-work"
-                work_root.mkdir(exist_ok=True)
+                work_root = (args.work_root or Path.cwd() / ".bk-work").resolve()
+                work_root.mkdir(parents=True, exist_ok=True)
                 tmp = tempfile.mkdtemp(prefix="build-", dir=work_root)
+                environment = (json.loads(args.environment.read_text(encoding="utf-8"))
+                               if args.environment else None)
                 inputs = []
                 outputs, executed, _ = build(
                     profile, TOOL, Path(tmp), Path.cwd() / ".bk-cache",
-                    to=target, cache_enabled=args.cache == "on", input_records=inputs)
+                    to=target, cache_enabled=args.cache == "on", input_records=inputs,
+                    environment=environment)
                 partial = target != next(reversed(nodes))
                 files = {f"{name}-{index}": path for name, paths in outputs.items()
                          for index, path in enumerate(paths)}
@@ -50,6 +55,8 @@ def main(argv=None):
                         "inputs": inputs, "partial": partial}
                 publish(out, files, info)
             else:
+                if args.environment or args.work_root:
+                    raise ValueError("environment and work-root require a node profile")
                 target = args.to or NODES[-1].name
                 if target not in [node.name for node in NODES]:
                     parser.error("unknown node: " + target)

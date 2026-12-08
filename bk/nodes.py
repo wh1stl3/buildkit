@@ -22,6 +22,15 @@ NODES = (
 INPUT_KINDS = frozenset({"source", "patched-source", "generated", "external", "legacy"})
 
 
+def tree_input(root, trees, item):
+    tree = trees[item["tree"]]
+    base = (root / tree["path"]).resolve()
+    path = (base / item.get("path", ".")).resolve()
+    if not path.is_relative_to(base):
+        raise ValueError(f"tree input escapes {item['tree']}: {item.get('path')}")
+    return base, path, tree
+
+
 def load_profile(path):
     path = Path(path).resolve()
     if path.is_dir():
@@ -32,6 +41,20 @@ def load_profile(path):
     nodes = config["nodes"]
     if not isinstance(nodes, dict) or not nodes:
         raise ValueError("profile nodes must be a nonempty object")
+    trees = config.get("source_trees", {})
+    if not isinstance(trees, dict):
+        raise ValueError("source_trees must be an object")
+    for name, tree in trees.items():
+        if (not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", name)
+                or not isinstance(tree, dict)
+                or set(tree) not in ({"path"}, {"path", "sha256"})
+                or not isinstance(tree["path"], str) or not tree["path"]
+                or ("sha256" in tree and (not isinstance(tree["sha256"], str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", tree["sha256"])))):
+            raise ValueError(f"invalid source tree: {name!r}")
+    variables = [name.upper().replace("-", "_") for name in trees]
+    if len(variables) != len(set(variables)):
+        raise ValueError("source tree names collide in the environment")
     for name, node in nodes.items():
         if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", name):
             raise ValueError(f"invalid node name: {name!r}")
@@ -52,6 +75,14 @@ def load_profile(path):
             raise ValueError(f"invalid outputs for {name}")
         if not isinstance(node.get("cwd", "."), str):
             raise ValueError(f"invalid cwd for {name}")
+        if type(node.get("relocatable", False)) is not bool:
+            raise ValueError(f"invalid relocatable setting for {name}")
+        incremental = node.get("incremental_tree")
+        if incremental is not None and (
+                not isinstance(incremental, str) or incremental not in trees
+                or not node.get("relocatable")
+                or {"tree": incremental} not in inputs):
+            raise ValueError(f"invalid incremental_tree for {name}")
         for item in inputs:
             if not isinstance(item, dict):
                 raise ValueError(f"invalid input for {name}")
@@ -59,6 +90,11 @@ def load_profile(path):
                 if (not isinstance(item["node"], str) or item["node"] not in nodes
                         or ("kind" in item and item["kind"] != "generated")):
                     raise ValueError(f"unknown dependency for {name}")
+            elif set(item) in ({"tree"}, {"tree", "path"}):
+                if (not isinstance(item["tree"], str) or item["tree"] not in trees
+                        or ("path" in item and (not isinstance(item["path"], str)
+                            or not item["path"] or Path(item["path"]).is_absolute()))):
+                    raise ValueError(f"invalid tree input for {name}: {item!r}")
             elif (set(item) in ({"path", "sha256"}, {"path", "sha256", "kind"},
                                 {"path", "kind"})
                   and isinstance(item["path"], str) and item["path"]

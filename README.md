@@ -68,6 +68,49 @@ input kinds must remain pinned. All files actually consumed must still be
 declared; hashing a partial input list does not establish a safe cache key.
 Inputs must remain unchanged while a node is running.
 
+A profile may define `source_trees` as a mapping from names to
+`{"path": "...", "sha256": "..."}`; the SHA-256 is optional for a live
+source tree. Node inputs `{"tree": "name"}` and
+`{"tree": "name", "path": "relative/file"}` refer to the whole tree and one
+contained file or directory respectively. A tree pin, when present, is
+enforced once even for a relative reference; relative inputs contribute their
+own content digest to the action key. Tree references cannot escape their root.
+For each referenced tree, the node receives `BK_SOURCE_TREE_NAME` with the
+resolved root (`name` uppercased, `-` replaced by `_`); names that would collide
+are rejected. Recipes must use this path rather than a separate hardcoded root.
+
+Node profiles now run in a clean environment instead of inheriting the host.
+The defaults are `TZ=UTC`, `SOURCE_DATE_EPOCH=0`, `LC_ALL=C`,
+`PYTHONHASHSEED=0`, a fixed system `PATH`, and private `HOME` and `TMPDIR`
+directories beneath the work root. This changes the behavior and invalidates
+the node cache of existing node profiles that relied on host environment
+variables. Legacy fixture profiles retain their previous execution behavior.
+`bk build --environment FILE` accepts a JSON object with optional `env` string
+values and `safe_directories` arrays keyed by node name (or `*` for every
+node). Paths may use `{root}` and `{out}`. `HOME` and `TMPDIR` must be absolute.
+Git system configuration is disabled and buildkit supplies a generated global
+configuration with the profile root, declared Git repository inputs, and these
+explicit safe directories. The complete resulting environment and Git config
+contents are included in the action key by default. Nodes may opt into
+`"relocatable": true` only when their outputs are independent of private work,
+default `HOME`, `TMPDIR`, and Git config paths. For these nodes the key replaces
+those paths with logical names, including `{out}`-dependent safe directories;
+execution still receives real paths. This is a recipe contract, not sandboxing:
+scripts must normalize any recorded paths and compiler output. Explicit `HOME`
+and `TMPDIR` values remain literal inputs to the key. `--work-root DIR` selects
+the node work root. The JSON file is a build invocation option, not a profile
+field.
+
+An explicitly relocatable node may set `"incremental_tree": "name"` when it
+declares that entire source tree as an input. On a cache miss, buildkit supplies
+`BK_INCREMENTAL_SOURCE` and its complete `BK_INCREMENTAL_DIGEST`. With caching
+enabled, `BK_INCREMENTAL_WORKSPACE` identifies a persistent, node-specific
+workspace whose identity includes all other action inputs. The recipe must
+validate its own workspace state, synchronize the current tree, and prevent
+failed or incomplete state from being reused. With `--cache=off` the workspace
+variable is absent and the recipe must build cold. As with the cache and
+delivery, this is a single-writer contract, not a concurrency protocol.
+
 The last declared node is the default target; `--to` selects a partial target
 and its ancestors, `--cache=off` disables cache reads and writes, and `--json`
 emits machine-readable results. Node work directories, including failed runs,

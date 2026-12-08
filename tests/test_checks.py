@@ -228,6 +228,25 @@ class CheckTests(unittest.TestCase):
                 (source / "two").write_text("added")
                 self.assertEqual(main(["check", "inputs", "--profile", str(profile)]), 1)
 
+    def test_source_tree_pin_is_checked_for_relative_references(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source"
+            source.mkdir()
+            (source / "one").write_text("one")
+            (source / "two").write_text("two")
+            config = {"source_trees": {"xnu": {"path": "source",
+                                                "sha256": input_digest(source)}},
+                      "nodes": {"one": {"command": ["true"],
+                                        "inputs": [{"tree": "xnu", "path": "one"}],
+                                        "outputs": ["{out}/result"]}}}
+            profile = root / "profile.json"
+            profile.write_text(json.dumps(config))
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                self.assertEqual(main(["check", "inputs", "--profile", str(profile)]), 0)
+                (source / "two").write_text("changed")
+                self.assertEqual(main(["check", "inputs", "--profile", str(profile)]), 1)
+
     def test_unpinned_inputs_require_source_kind_and_exist(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

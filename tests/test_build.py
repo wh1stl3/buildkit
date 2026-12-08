@@ -6,14 +6,263 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from bk.checks import PROFILES, ROOT
 from bk.delivery import verify
 from bk.key import digest
-from bk.pipeline import build
+from bk.pipeline import build, logical_environment
 
 
 class BuildTests(unittest.TestCase):
+    def test_logical_git_config_sorting_and_path_boundaries(self):
+        def normalized(work):
+            out = work / "node"
+            home = work.parent / ".bk-env/home"
+            tmp = work.parent / ".bk-env/tmp"
+            env = {"HOME": str(home), "TMPDIR": str(tmp),
+                   "GIT_CONFIG_GLOBAL": str(tmp / "config"),
+                   "FIXED": str(work) + "-different"}
+            paths = sorted(("/m/repository", str(out / "repo")))
+            git = "[safe]\n" + "".join("\tdirectory = " + json.dumps(p) + "\n" for p in paths)
+            return logical_environment(env, git, work, out, {})
+        first_env, first_git = normalized(Path("/a/work"))
+        second_env, second_git = normalized(Path("/z/work"))
+        self.assertEqual(first_git, second_git)
+        self.assertEqual(first_env["FIXED"], "/a/work-different")
+        self.assertNotEqual(first_env["FIXED"], second_env["FIXED"])
+
+    def test_tree_relative_input_supplies_authoritative_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "tree"
+            source.mkdir()
+            (source / "input").write_text("tree content")
+            code = ("import os,pathlib,sys;"
+                    "pathlib.Path(sys.argv[1]).write_text("
+                    "(pathlib.Path(os.environ['BK_SOURCE_TREE_XNU'])/'input').read_text())")
+            profile = root / "profile.json"
+            profile.write_text(json.dumps({"source_trees": {"xnu": {"path": "tree"}},
+                "nodes": {"one": {"command": [sys.executable, "-c", code, "{out}/result"],
+                    "inputs": [{"tree": "xnu", "path": "input"}],
+                    "outputs": ["{out}/result"]}}}))
+            done, executed, _ = build(profile, "", root / "work", root / "cache")
+            self.assertEqual(executed, ["one"])
+            self.assertEqual(done["one"][0].read_text(), "tree content")
+
+    def test_relocatable_node_reuses_cache_across_work_roots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profile = root / "profile.json"
+            node = {"command": [sys.executable, "-c",
+                                "import pathlib,sys;pathlib.Path(sys.argv[1]).write_text('ok')",
+                                "{out}/result"], "inputs": [], "outputs": ["{out}/result"],
+                    "relocatable": True}
+            profile.write_text(json.dumps({"nodes": {"one": node}}))
+            options = {"safe_directories": {"one": ["{out}/repo"]}}
+            first, executed, keys = build(profile, "", root / "a/first", root / "cache",
+                                          environment=options)
+            self.assertEqual(executed, ["one"])
+            second, executed, warm = build(profile, "", root / "b/second", root / "cache",
+                                           environment=options)
+            self.assertEqual(executed, [])
+            self.assertEqual(keys, warm)
+            self.assertEqual(first["one"][0].read_bytes(), second["one"][0].read_bytes())
+            cold, executed, _ = build(profile, "", root / "c/third", root / "cache",
+                                      cache_enabled=False, environment=options)
+            self.assertEqual(executed, ["one"])
+            self.assertEqual(first["one"][0].read_bytes(), cold["one"][0].read_bytes())
+
+    def test_source_tree_references_track_files_and_root_pin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source"
+            source.mkdir()
+            (source / "one").write_text("one")
+            (source / "two").write_text("two")
+            profile = root / "profile.json"
+            def node(item):
+                return {"command": [sys.executable, "-c",
+                                    "import pathlib,sys;pathlib.Path(sys.argv[1]).write_text('ok')",
+                                    "{out}/result"], "inputs": [item],
+                        "outputs": ["{out}/result"], "relocatable": True}
+            config = {"source_trees": {"xnu": {"path": "source"}}, "nodes": {
+                "one": node({"tree": "xnu", "path": "one"}),
+                "two": node({"tree": "xnu", "path": "two"}),
+                "all": {**node({"tree": "xnu"}),
+                        "inputs": [{"tree": "xnu"}, {"node": "one"}, {"node": "two"}]}}}
+            profile.write_text(json.dumps(config))
+            _, executed, first = build(profile, "", root / "a/work", root / "cache", to="all")
+            self.assertEqual(set(executed), {"one", "two", "all"})
+            (source / "one").write_text("changed")
+            _, executed, second = build(profile, "", root / "b/work", root / "cache", to="all")
+            self.assertEqual(set(executed), {"one", "all"})
+            self.assertEqual(first["two"], second["two"])
+            config["source_trees"]["xnu"]["sha256"] = "0" * 64
+            profile.write_text(json.dumps(config))
+            with self.assertRaisesRegex(ValueError, "source tree mismatch"):
+                build(profile, "", root / "c/work", root / "cache", to="one")
+            config["nodes"]["one"]["inputs"] = [{"tree": "xnu", "path": "../outside"}]
+            config["source_trees"]["xnu"].pop("sha256")
+            profile.write_text(json.dumps(config))
+            with self.assertRaisesRegex(ValueError, "tree input escapes"):
+                build(profile, "", root / "d/work", root / "cache", to="one")
+
+    def test_incremental_workspace_tracks_non_tree_inputs_and_cache_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source"
+            source.mkdir()
+            (source / "one").write_text("one")
+            other = root / "other"
+            other.write_text("other")
+            code = ("import json,os,pathlib,sys;"
+                    "pathlib.Path(sys.argv[1]).write_text(json.dumps({"
+                    "'family':pathlib.Path(os.environ.get('BK_INCREMENTAL_WORKSPACE','off')).name,"
+                    "'source':os.environ['BK_INCREMENTAL_SOURCE'],"
+                    "'digest':os.environ['BK_INCREMENTAL_DIGEST']}))")
+            profile = root / "profile.json"
+            profile.write_text(json.dumps({"source_trees": {"xnu": {"path": "source"}},
+                "nodes": {"one": {"command": [sys.executable, "-c", code, "{out}/result"],
+                    "inputs": [{"tree": "xnu"}, {"path": "other", "kind": "source"}],
+                    "outputs": ["{out}/result"], "relocatable": True,
+                    "incremental_tree": "xnu"}}}))
+            def run(name, enabled=True):
+                result, executed, _ = build(profile, "", root / name / "work",
+                                            root / "cache", cache_enabled=enabled)
+                return json.loads(result["one"][0].read_text()), executed
+            first, executed = run("one")
+            self.assertEqual(executed, ["one"])
+            self.assertEqual(first["source"], str(source))
+            (source / "one").write_text("changed")
+            second, executed = run("two")
+            self.assertEqual(executed, ["one"])
+            self.assertEqual(first["family"], second["family"])
+            self.assertNotEqual(first["digest"], second["digest"])
+            other.write_text("changed")
+            third, executed = run("three")
+            self.assertEqual(executed, ["one"])
+            self.assertNotEqual(second["family"], third["family"])
+            cold, executed = run("cold", False)
+            self.assertEqual(executed, ["one"])
+            self.assertEqual(cold["family"], "off")
+
+    def test_node_environment_is_controlled_and_in_cache_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profile = root / "profile.json"
+            code = ("import json,os,pathlib,sys;"
+                    "pathlib.Path(sys.argv[1]).write_text(json.dumps({"
+                    "'env':dict(os.environ),"
+                    "'git':pathlib.Path(os.environ['GIT_CONFIG_GLOBAL']).read_text()}))")
+            profile.write_text(json.dumps({"nodes": {"one": {
+                "command": [sys.executable, "-c", code, "{out}/result"],
+                "inputs": [], "outputs": ["{out}/result"]}}}))
+            env = {"env": {"TZ": "UTC", "ZERO_AR_DATE": "1"},
+                   "safe_directories": {"one": [str(root / "trusted")]}}
+            with mock.patch.dict(os.environ, {"BK_TEST_HOST_SECRET": "not-declared"}):
+                outputs, executed, first = build(profile, "", root / "first", root / "cache",
+                                                   environment=env)
+                self.assertEqual(executed, ["one"])
+                record = json.loads(outputs["one"][0].read_text())
+                self.assertNotIn("BK_TEST_HOST_SECRET", record["env"])
+                self.assertEqual(record["env"]["TZ"], "UTC")
+                self.assertEqual(record["env"]["SOURCE_DATE_EPOCH"], "0")
+                self.assertEqual(record["env"]["PYTHONHASHSEED"], "0")
+                self.assertEqual(record["env"]["ZERO_AR_DATE"], "1")
+                self.assertEqual(record["env"]["GIT_CONFIG_NOSYSTEM"], "1")
+                self.assertIn(str(root / "trusted").replace("\\", "\\\\"), record["git"])
+                git = shutil.which("git")
+                if git:
+                    result = subprocess.run([git, "config", "--global", "--get-all",
+                                             "safe.directory"], env=record["env"],
+                                            capture_output=True, text=True, check=True)
+                    self.assertEqual(set(result.stdout.splitlines()),
+                                     {str(root), str(root / "trusted")})
+                _, executed, warm = build(profile, "", root / "warm", root / "cache",
+                                            environment=env)
+                self.assertEqual(executed, [])
+                self.assertEqual(first, warm)
+                changed = {"env": {**env["env"], "TZ": "GMT"},
+                           "safe_directories": env["safe_directories"]}
+                _, executed, last = build(profile, "", root / "changed", root / "cache",
+                                            environment=changed)
+                self.assertEqual(executed, ["one"])
+                self.assertNotEqual(first, last)
+                other_safe = {"env": env["env"],
+                              "safe_directories": {"one": [str(root / "other")]}}
+                _, executed, last = build(profile, "", root / "other", root / "cache",
+                                            environment=other_safe)
+                self.assertEqual(executed, ["one"])
+                self.assertNotEqual(first, last)
+
+    def test_each_controlled_variable_changes_the_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profile = root / "profile.json"
+            profile.write_text(json.dumps({"nodes": {"one": {
+                "command": [sys.executable, "-c",
+                            "import pathlib,sys;pathlib.Path(sys.argv[1]).write_text('ok')",
+                            "{out}/result"], "inputs": [], "outputs": ["{out}/result"]}}}))
+            options = {"env": {"HOME": str(root / "home"), "TMPDIR": str(root / "tmp"),
+                               "TZ": "UTC", "SOURCE_DATE_EPOCH": "0", "LC_ALL": "C",
+                               "PYTHONHASHSEED": "0", "PATH": os.defpath}}
+            _, _, first = build(profile, "", root / "first", root / "cache",
+                                environment=options)
+            changes = {"HOME": str(root / "other-home"), "TMPDIR": str(root / "other-tmp"),
+                       "TZ": "GMT", "SOURCE_DATE_EPOCH": "1", "LC_ALL": "POSIX",
+                       "PYTHONHASHSEED": "1", "PATH": os.defpath + os.pathsep + str(root)}
+            for name, value in changes.items():
+                with self.subTest(name=name):
+                    changed = {"env": {**options["env"], name: value}}
+                    _, executed, last = build(profile, "", root / ("change-" + name),
+                                               root / "cache", environment=changed)
+                    self.assertEqual(executed, ["one"])
+                    self.assertNotEqual(first, last)
+            for name, value in (("PYTHONHASHSEED", "random"),
+                                ("SOURCE_DATE_EPOCH", "-1"),
+                                ("GIT_CONFIG_GLOBAL", "/tmp/other")):
+                with self.subTest(invalid=name):
+                    with self.assertRaises(ValueError):
+                        build(profile, "", root / ("invalid-" + name), root / "cache",
+                              environment={"env": {name: value}})
+
+    def test_cli_environment_file_and_work_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profile = root / "profile.json"
+            profile.write_text(json.dumps({"nodes": {"one": {
+                "command": [sys.executable, "-c",
+                            "import os,pathlib,sys;pathlib.Path(sys.argv[1]).write_text(os.environ['TZ'])",
+                            "{out}/result"], "inputs": [], "outputs": ["{out}/result"]}}}))
+            config = root / "environment.json"
+            config.write_text(json.dumps({"env": {"TZ": "GMT"}}))
+            env = {**os.environ, "PYTHONPATH": str(ROOT)}
+            command = [sys.executable, "-B", "-m", "bk", "build",
+                       "--profile", str(profile), "--environment", str(config),
+                       "--work-root", str(root / "custom-work"), "--json"]
+            result = subprocess.run(command, cwd=root, env=env, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((root / "out/current/one-0.bin").read_text(), "GMT")
+            self.assertTrue((root / "custom-work/.bk-env/home").is_dir())
+
+    def test_dynamic_safe_directory_participates_in_cache_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profile = root / "profile.json"
+            profile.write_text(json.dumps({"nodes": {"one": {
+                "command": [sys.executable, "-c",
+                            "import pathlib,sys;pathlib.Path(sys.argv[1]).write_text('ok')",
+                            "{out}/result"], "inputs": [], "outputs": ["{out}/result"]}}}))
+            options = {"safe_directories": {"one": ["{out}/repo"]}}
+            _, first_run, first = build(profile, "", root / "first", root / "cache",
+                                         environment=options)
+            _, second_run, second = build(profile, "", root / "second", root / "cache",
+                                           environment=options)
+            self.assertEqual(first_run, ["one"])
+            self.assertEqual(second_run, ["one"])
+            self.assertNotEqual(first, second)
+
     def test_unpinned_source_rebuilds_only_affected_node(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -140,7 +389,7 @@ class BuildTests(unittest.TestCase):
             self.assertEqual(changed.returncode, 0, changed.stderr)
             self.assertEqual(json.loads(changed.stdout)["executed"], ["headers", "library"])
 
-            _, _, keys = build(profile, tool, root / "inspect", root / ".bk-cache",
+            _, _, keys = build(profile, tool, root / ".bk-work" / "inspect", root / ".bk-cache",
                                to="library")
             entry = root / ".bk-cache" / "profile-nodes" / keys["library"]
             (entry / "0").write_text("corrupt")
