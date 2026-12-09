@@ -11,6 +11,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
+from bk.cache import Cache
 from bk.checks import PROFILES, ROOT
 from bk.cli import main
 from bk.delivery import verify
@@ -97,6 +98,108 @@ class BuildTests(unittest.TestCase):
             last, executed, _ = build(profile, "", root / "c/work", root / "cache")
             self.assertEqual(executed, ["one", "two"])
             self.assertEqual(last["two"][0].read_text(), "changedoff")
+
+    def test_tree_pin_warns_but_bypasses_cache_and_incremental_workspace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            directory = root / "headers"
+            directory.mkdir()
+            header = directory / "header"
+            header.write_text("first")
+            baseline = input_digest(directory)
+            source = root / "source"
+            source.mkdir()
+            (source / "file").write_text("source")
+            code = ("import os,pathlib,sys;"
+                    "pathlib.Path(sys.argv[1]).write_text("
+                    "pathlib.Path(sys.argv[2]).read_text()+"
+                    "os.environ.get('BK_INCREMENTAL_WORKSPACE','off'))")
+            copy = ("import pathlib,sys;"
+                    "pathlib.Path(sys.argv[1]).write_text(pathlib.Path(sys.argv[2]).read_text())")
+            config = {"source_trees": {"xnu": {"path": "source", "pin": "content",
+                                                 "sha256": input_digest(source)}},
+                      "nodes": {
+                          "one": {"command": [sys.executable, "-c", code, "{out}/result",
+                                              str(header)],
+                                  "inputs": [{"tree": "xnu"},
+                                             {"path": "headers", "pin": "tree",
+                                              "sha256": baseline}],
+                                  "outputs": ["{out}/result"], "relocatable": True,
+                                  "incremental_tree": "xnu"},
+                          "two": {"command": [sys.executable, "-c", copy, "{out}/result",
+                                              "{node:one}"],
+                                  "inputs": [{"node": "one"}], "outputs": ["{out}/result"],
+                                  "relocatable": True}}}
+            profile = root / "profile.json"
+            profile.write_text(json.dumps(config))
+            cache = root / "cache"
+            records = []
+            first, executed, first_keys = build(profile, "", root / "a/work", cache,
+                                                input_records=records)
+            self.assertEqual(executed, ["one", "two"])
+            self.assertEqual(first["two"][0].read_text(), "firstoff")
+            self.assertEqual(records[1], {"name": "one-1", "sha256": baseline})
+            self.assertFalse((cache / "profile-nodes" / first_keys["one"]).exists())
+            self.assertFalse((cache / "incremental").exists())
+
+            poison = root / "poison"
+            poison.write_text("cached")
+            Cache(cache / "profile-nodes").put_files(first_keys["one"], [poison])
+            warm, executed, warm_keys = build(profile, "", root / "b/work", cache)
+            self.assertEqual(executed, ["one"])
+            self.assertEqual(warm["two"][0].read_text(), "firstoff")
+            self.assertEqual(first_keys, warm_keys)
+
+            header.write_text("changed")
+            actual = input_digest(directory)
+            records = []
+            warning = io.StringIO()
+            with redirect_stderr(warning):
+                last, executed, last_keys = build(profile, "", root / "c/work", cache,
+                                                  input_records=records)
+            self.assertEqual(executed, ["one", "two"])
+            self.assertEqual(last["two"][0].read_text(), "changedoff")
+            self.assertEqual(first_keys["one"], last_keys["one"])
+            self.assertEqual(records[1], {"name": "one-1", "sha256": actual})
+            self.assertIn("WARNING directory tree mismatch", warning.getvalue())
+            self.assertIn(actual, warning.getvalue())
+            self.assertIn(baseline, warning.getvalue())
+
+            header.unlink()
+            directory.rmdir()
+            with self.assertRaisesRegex(ValueError, "missing input: headers"):
+                build(profile, "", root / "d/work", cache)
+
+    def test_tree_pin_cli_records_observed_tree_digest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            directory = root / "headers"
+            directory.mkdir()
+            header = directory / "header"
+            header.write_text("first")
+            baseline = input_digest(directory)
+            profile = root / "profile.json"
+            profile.write_text(json.dumps({"nodes": {"one": {
+                "command": [sys.executable, "-c",
+                            "import pathlib,sys;pathlib.Path(sys.argv[1]).write_text('ok')",
+                            "{out}/result"],
+                "inputs": [{"path": "headers", "pin": "tree", "sha256": baseline}],
+                "outputs": ["{out}/result"], "relocatable": True}}}))
+            command = [sys.executable, "-B", "-m", "bk", "build",
+                       "--profile", str(profile), "--json"]
+            env = {**os.environ, "PYTHONPATH": str(ROOT)}
+
+            first = subprocess.run(command, cwd=root, env=env, text=True, capture_output=True)
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertEqual(verify(root / "out/current")["inputs"],
+                             [{"name": "one-0", "sha256": baseline}])
+            header.write_text("changed")
+            changed = subprocess.run(command, cwd=root, env=env, text=True, capture_output=True)
+            self.assertEqual(changed.returncode, 0, changed.stderr)
+            self.assertEqual(json.loads(changed.stdout)["executed"], ["one"])
+            self.assertIn("WARNING directory tree mismatch", changed.stderr)
+            self.assertEqual(verify(root / "out/current")["inputs"],
+                             [{"name": "one-0", "sha256": input_digest(directory)}])
 
     def test_content_directory_rejected_and_legacy_json_notice_is_stderr(self):
         with tempfile.TemporaryDirectory() as tmp:

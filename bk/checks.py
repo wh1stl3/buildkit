@@ -111,7 +111,7 @@ def check_profile_inputs(profile, deny_history=False):
                     path = declared.resolve()
                     if "pin" not in item:
                         pins.legacy()
-                expected = item.get("sha256")
+                expected = None if item.get("pin") == "tree" else item.get("sha256")
                 if (path in seen and seen[path] is not None and expected is not None
                         and seen[path] != expected):
                     raise CheckFailure(f"conflicting declarations: {item['path']}")
@@ -158,7 +158,7 @@ def check_profile_inputs(profile, deny_history=False):
         pin_fields(entry)
         if "pin" not in entry:
             pins.legacy()
-        if entry.get("pin") == "version":
+        if entry.get("pin") in ("version", "tree"):
             if field != "path":
                 raise CheckFailure("inventory must be content pinned")
             name = entry[field]

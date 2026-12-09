@@ -592,6 +592,166 @@ class CheckTests(unittest.TestCase):
             self.assertEqual(result, 1)
             self.assertIn("missing input", output)
 
+    def test_tree_pin_checks_tree_changes_and_requires_a_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            directory = root / "headers"
+            directory.mkdir()
+            nested = directory / "nested"
+            nested.mkdir()
+            header = nested / "header"
+            header.write_text("one")
+            baseline = input_digest(directory)
+            item = {"path": "headers", "pin": "tree", "sha256": baseline}
+            profile = root / "profile.json"
+            node = {"command": ["true"], "inputs": [item], "outputs": ["{out}/result"]}
+
+            def run():
+                profile.write_text(json.dumps({"nodes": {"one": node}}))
+                output = io.StringIO()
+                with redirect_stdout(output), redirect_stderr(output):
+                    result = main(["check", "inputs", "--profile", str(profile)])
+                return result, output.getvalue()
+
+            result, output = run()
+            self.assertEqual(result, 0, output)
+            self.assertNotIn("WARNING", output)
+            header.write_text("two")
+            result, output = run()
+            self.assertEqual(result, 0, output)
+            self.assertIn("WARNING directory tree mismatch: headers:", output)
+            self.assertIn(input_digest(directory), output)
+            self.assertIn(baseline, output)
+            header.write_text("one")
+            (nested / "extra").write_text("extra")
+            result, output = run()
+            self.assertEqual(result, 0, output)
+            self.assertIn("WARNING directory tree mismatch", output)
+
+            node["inputs"] = [item, {**item, "sha256": "0" * 64}]
+            result, output = run()
+            self.assertEqual(result, 0, output)
+            self.assertEqual(output.count("WARNING directory tree mismatch"), 2)
+            node["inputs"] = [{"path": "missing", "pin": "tree", "sha256": baseline}]
+            result, output = run()
+            self.assertEqual(result, 1)
+            self.assertIn("missing input: missing", output)
+            node["inputs"] = [{"path": "headers/nested/header", "pin": "tree",
+                               "sha256": baseline}]
+            result, output = run()
+            self.assertEqual(result, 1)
+            self.assertIn("tree input is not a directory", output)
+            for invalid in ({"path": "headers", "pin": "tree"},
+                            {"path": "headers", "pin": "tree", "sha256": "invalid"},
+                            {**item, "version": "1.0"},
+                            {**item, "marker": {"path": "header", "sha256": baseline}}):
+                with self.subTest(invalid=invalid):
+                    node["inputs"] = [invalid]
+                    result, output = run()
+                    self.assertEqual(result, 1, output)
+                    self.assertIn("invalid tree pin", output)
+
+    def test_tree_pin_in_legacy_input_list_and_inventory_rejection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            directory = root / "headers"
+            directory.mkdir()
+            (directory / "header").write_text("one")
+            item = {"path": "headers", "pin": "tree", "sha256": input_digest(directory)}
+            profile = root / "profile.json"
+
+            def run(entry):
+                profile.write_text(json.dumps({"root": ".", "inputs": [entry]}))
+                output = io.StringIO()
+                with redirect_stdout(output), redirect_stderr(output):
+                    result = main(["check", "inputs", "--profile", str(profile)])
+                return result, output.getvalue()
+
+            result, output = run(item)
+            self.assertEqual(result, 0, output)
+            (directory / "header").write_text("two")
+            result, output = run(item)
+            self.assertEqual(result, 0, output)
+            self.assertIn("WARNING directory tree mismatch", output)
+            result, output = run({"inventory": "inventory.json", "pin": "tree",
+                                  "sha256": "0" * 64})
+            self.assertEqual(result, 1, output)
+            self.assertIn("inventory must be content pinned", output)
+
+    @unittest.skipIf(os.name == "nt", "requires Unix file modes and symlinks")
+    def test_tree_pin_tracks_modes_and_symlink_targets_without_following(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            directory = root / "headers"
+            directory.mkdir()
+            header = directory / "header"
+            header.write_text("one")
+            target = root / "target"
+            target.write_text("outside")
+            link = directory / "link"
+            link.symlink_to(target)
+            baseline = input_digest(directory)
+            item = {"path": "headers", "pin": "tree", "sha256": baseline}
+            profile = root / "profile.json"
+            profile.write_text(json.dumps({"nodes": {"one": {"command": ["true"],
+                "inputs": [item], "outputs": ["{out}/result"]}}}))
+
+            def run():
+                output = io.StringIO()
+                with redirect_stdout(output), redirect_stderr(output):
+                    result = main(["check", "inputs", "--profile", str(profile)])
+                self.assertEqual(result, 0, output.getvalue())
+                return output.getvalue()
+
+            target.write_text("changed outside")
+            self.assertNotIn("WARNING", run())
+            header.chmod(header.stat().st_mode ^ 0o100)
+            self.assertIn("WARNING directory tree mismatch", run())
+            header.chmod(header.stat().st_mode ^ 0o100)
+            link.unlink()
+            link.symlink_to(root / "different-target")
+            self.assertIn("WARNING directory tree mismatch", run())
+
+    @unittest.skipIf(os.name == "nt", "requires executable shell scripts")
+    def test_multiline_tool_version_uses_first_dotted_version_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tool = root / "llvm-cxxfilt"
+            tool.write_text("#!/bin/sh\nprintf '/usr/lib/llvm-14/bin/llvm-cxxfilt\\n"
+                            "Ubuntu LLVM version 14.0.0\\nmore information\\n'\n")
+            tool.chmod(0o755)
+            item = {"path": "llvm-cxxfilt", "pin": "version",
+                    "version": "Ubuntu LLVM version 14.0.0"}
+            profile = root / "profile.json"
+
+            def run():
+                profile.write_text(json.dumps({"nodes": {"one": {"command": ["true"],
+                    "inputs": [item], "outputs": ["{out}/result"]}}}))
+                output = io.StringIO()
+                with redirect_stdout(output), redirect_stderr(output):
+                    result = main(["check", "inputs", "--profile", str(profile)])
+                return result, output.getvalue()
+
+            result, output = run()
+            self.assertEqual(result, 0, output)
+            self.assertNotIn("WARNING", output)
+            tool.write_text("#!/bin/sh\nprintf '%s\\n' 'C:\\llvm\\14.0\\llvm-cxxfilt' "
+                            "'Ubuntu LLVM version 14.0.0'\n")
+            result, output = run()
+            self.assertEqual(result, 0, output)
+            self.assertNotIn("WARNING", output)
+            tool.write_text("#!/bin/sh\nprintf '/usr/lib/llvm-15/bin/llvm-cxxfilt\\n"
+                            "Ubuntu LLVM version 15.0.0\\nUbuntu LLVM version 14.0.0\\n'\n")
+            result, output = run()
+            self.assertEqual(result, 0, output)
+            self.assertIn("WARNING tool version mismatch", output)
+            self.assertIn("Ubuntu LLVM version 15.0.0", output)
+            tool.write_text("#!/bin/sh\nprintf '/usr/lib/llvm-14/bin/llvm-cxxfilt\\n"
+                            "Ubuntu LLVM version 14.0.0\\n' >&2\n")
+            result, output = run()
+            self.assertEqual(result, 0, output)
+            self.assertNotIn("WARNING", output)
+
     def test_content_source_tree_and_legacy_notice(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -237,8 +237,9 @@ def build_nodes(profile, config, work, cache, to, cache_enabled, input_records=N
         if executable is None or not Path(executable).is_file():
             raise ValueError(f"tool not found for {name}: {program}")
         executable = str(Path(executable).resolve())
+        keyed_inputs = [item for item in inputs if item.get("pin") != "tree"]
         declaration = {"node": name, "command": node["command"], "cwd": str(cwd),
-                       "outputs": node["outputs"], "inputs": inputs,
+                       "outputs": node["outputs"], "inputs": keyed_inputs,
                        "toolchain": {"executable": executable, "sha256": digest(executable),
                                      "identifier": config.get("toolchain")},
                        "parameters": config.get("parameters", {}),
@@ -250,7 +251,7 @@ def build_nodes(profile, config, work, cache, to, cache_enabled, input_records=N
             family["inputs"] = [
                 {**item, "sha256": "{incremental-tree}"}
                 if item.get("tree") == incremental and item.get("relative") == "."
-                else item for item in inputs
+                else item for item in keyed_inputs
             ]
             env["BK_INCREMENTAL_SOURCE"] = str((root / trees[incremental]["path"]).resolve())
             env["BK_INCREMENTAL_DIGEST"] = tree_digests[incremental]

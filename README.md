@@ -79,10 +79,12 @@ Input declarations may explicitly select a pin level:
   An explicitly content-pinned ordinary directory is rejected. Whole source
   trees instead use `source_trees` as described below.
 - `{"path": "/usr/bin/git", "pin": "version", "version": "git version 2.34.1"}`
-  requires an executable file; the optional `version` is compared to the first
-  output line of `path --version`. A mismatch, nonzero exit or timeout warns
-  and continues. The probe runs the declared executable, including during
-  `bk check inputs`, in the host environment without sandboxing.
+  requires an executable file. The optional `version` is compared to the first
+  output line of `path --version` if it matches, otherwise to the first line
+  containing a dotted version number, or to the first line if there is none.
+  A mismatch, nonzero exit or timeout warns and continues. The probe runs the
+  declared executable, including during `bk check inputs`, in the host
+  environment without sandboxing.
   `resolved_path` may specify the expected resolved path; a
   difference also warns. The file's current digest enters the cache key and
   manifest but is not compared with a content pin. Use this level for drivers
@@ -97,6 +99,15 @@ Input declarations may explicitly select a pin level:
   and do not receive an incremental workspace, because the directory's
   contents are not in the key. Their manifest digest identifies only the
   directory path and observed marker, not the tree's contents.
+- `{"path": "/usr/include", "pin": "tree", "sha256": "..."}` requires a
+  directory and a baseline tree digest calculated with `bk.key.input_digest`,
+  the same algorithm as `source_trees`. A changed digest warns and continues;
+  a missing directory fails. The observed digest is recorded in the delivery
+  manifest, but this directory is excluded from action-key inputs. Nodes with
+  such a directory bypass node-cache reads and writes and do not receive an
+  incremental workspace. Entries include names, file contents, modes and
+  symlink targets, but symlinks are not followed, so changes within a linked
+  directory are not detected.
 
 The default when `pin` is absent is **legacy behavior**, with one notice per
 check or build: existing SHA-256 pins, including ordinary directory tree pins,
@@ -106,10 +117,11 @@ pins, and the inventory itself must be content-pinned. An external-input
 provenance exemption always requires a content pin. Pin levels also apply to
 individual files in legacy profile inventories.
 
-Version pins and directory markers do not establish byte-for-byte
-reproducibility across hosts. A previously verified baseline is tied to its
-specific environment; a changed host or an undetected directory change requires
-new validation. Declared inputs and version strings do not prove input closure.
+Version pins, directory markers and warning-only tree pins do not establish
+byte-for-byte reproducibility across hosts. A previously verified baseline is
+tied to its specific environment; a changed host or an undetected directory
+change requires new validation. Declared inputs and version strings do not
+prove input closure.
 
 An independently supplied file may declare `"origin": "external-input"` and
 `"provenance": {"source": "...", "generation": "...", "irreproducible": "..."}`.

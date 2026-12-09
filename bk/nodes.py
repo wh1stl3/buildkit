@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from .key import digest, key
+from .key import digest, input_digest, key
 
 
 @dataclass(frozen=True)
@@ -31,8 +31,18 @@ def pin_fields(item, tree=False):
     if "pin" not in item:
         return
     pin = item["pin"]
-    if pin not in ("content", "version") or tree and pin != "content":
+    if pin not in ("content", "version", "tree") or tree and pin != "content":
         raise ValueError(f"invalid pin: {item!r}")
+    if pin == "tree":
+        if (not isinstance(item.get("sha256"), str)
+                or not re.fullmatch(r"[0-9a-f]{64}", item["sha256"])
+                or any(field in item for field in
+                       ("version", "marker", "bytes", "origin", "provenance"))):
+            raise ValueError(f"invalid tree pin: {item!r}")
+        if "resolved_path" in item and (
+                not isinstance(item["resolved_path"], str) or not item["resolved_path"].strip()):
+            raise ValueError(f"invalid resolved_path: {item!r}")
+        return
     if pin == "content":
         if (not isinstance(item.get("sha256"), str)
                 or not re.fullmatch(r"[0-9a-f]{64}", item["sha256"])
@@ -82,6 +92,14 @@ class PinChecks:
             if os.path.normcase(str(path)) != expected:
                 print(f"WARNING resolved path mismatch: {item['path']}: "
                       f"{path} != {expected}", file=sys.stderr)
+        if item["pin"] == "tree":
+            if not path.is_dir():
+                raise ValueError(f"tree input is not a directory: {item['path']}")
+            actual = input_digest(path)
+            if actual != item["sha256"]:
+                print(f"WARNING directory tree mismatch: {item['path']}: "
+                      f"{actual} != {item['sha256']}", file=sys.stderr)
+            return actual, False
         if path.is_dir():
             if "version" in item:
                 raise ValueError(f"directory cannot specify a tool version: {item['path']}")
@@ -115,6 +133,11 @@ class PinChecks:
             else:
                 lines = (result.stdout or result.stderr).splitlines()
                 actual_version = lines[0].strip() if lines else ""
+                if actual_version != item["version"]:
+                    actual_version = next(
+                        (line.strip() for line in lines
+                         if re.search(r"(?<![\w./\\-])\d+\.\d+(?:\.\d+)*\b", line)),
+                        actual_version)
                 if result.returncode or actual_version != item["version"]:
                     print(f"WARNING tool version mismatch: {item['path']}: "
                           f"{actual_version!r} != {item['version']!r}", file=sys.stderr)
@@ -226,7 +249,10 @@ def load_profile(path):
                        {"path", "sha256", "kind", "origin", "provenance"})
                    or (item.get("pin") == "version"
                        and set(item) <= {"path", "kind", "pin", "version",
-                                         "resolved_path", "marker"}))
+                                          "resolved_path", "marker"})
+                   or (item.get("pin") == "tree"
+                       and set(item) <= {"path", "kind", "pin", "sha256",
+                                          "resolved_path"}))
                   and "path" in item
                   and isinstance(item["path"], str) and item["path"]
                   and ("kind" not in item or item["kind"] in INPUT_KINDS)
