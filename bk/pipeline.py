@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .cache import Cache
 from .key import digest, input_digest, key
-from .nodes import NODES, external_file_digest, external_input, load_profile, tree_input
+from .nodes import NODES, PinChecks, external_file_digest, external_input, load_profile, tree_input
 
 
 def node_environment(work, root, name, inputs, out, options):
@@ -107,6 +107,7 @@ def build(profile, tool, work, cache, to=None, cache_enabled=True, input_records
     if "nodes" in config:
         return build_nodes(profile_path, config, work, cache, to, cache_enabled,
                            input_records, environment)
+    PinChecks().legacy()
     if environment is not None:
         raise ValueError("environment requires a node profile")
     profile = profile_path.parent
@@ -168,6 +169,7 @@ def build_nodes(profile, config, work, cache, to, cache_enabled, input_records=N
     store = Cache(Path(cache) / "profile-nodes") if cache_enabled else None
     done, executed, keys = {}, [], {}
     trees, tree_digests = config.get("source_trees", {}), {}
+    pins = PinChecks()
 
     def visit(name):
         if name in done:
@@ -176,10 +178,12 @@ def build_nodes(profile, config, work, cache, to, cache_enabled, input_records=N
         dependencies = [item["node"] for item in node["inputs"] if "node" in item]
         for dep in dependencies:
             visit(dep)
-        inputs = []
+        inputs, node_cacheable = [], True
         for index, item in enumerate(node["inputs"]):
             if "tree" in item:
                 base, path, tree = tree_input(root, trees, item)
+                if "pin" not in tree:
+                    pins.legacy()
                 if item["tree"] not in tree_digests:
                     if not base.is_dir():
                         raise ValueError(f"source tree is not a directory: {base}")
@@ -195,12 +199,18 @@ def build_nodes(profile, config, work, cache, to, cache_enabled, input_records=N
                     input_records.append({"name": f"{name}-{index}", "sha256": actual})
             elif "path" in item:
                 path = (root / item["path"]).resolve()
-                actual = (external_file_digest(path) if external_input(item)
-                          else input_digest(path))
-                if "sha256" in item and actual != item["sha256"]:
-                    raise ValueError(f"input mismatch for {name}: {item['path']}")
+                if "pin" in item:
+                    actual, cacheable = pins.check(item, path, root)
+                    node_cacheable &= cacheable
+                else:
+                    pins.legacy()
+                    actual = (external_file_digest(path) if external_input(item)
+                              else input_digest(path))
+                    if "sha256" in item and actual != item["sha256"]:
+                        raise ValueError(f"input mismatch for {name}: {item['path']}")
                 inputs.append({"path": str(path), "sha256": actual,
-                               **({"kind": item["kind"]} if "kind" in item else {})})
+                               **({"kind": item["kind"]} if "kind" in item else {}),
+                               **({"pin": item["pin"]} if "pin" in item else {})})
                 if input_records is not None:
                     input_records.append({"name": f"{name}-{index}", "sha256": actual})
             else:
@@ -244,12 +254,12 @@ def build_nodes(profile, config, work, cache, to, cache_enabled, input_records=N
             ]
             env["BK_INCREMENTAL_SOURCE"] = str((root / trees[incremental]["path"]).resolve())
             env["BK_INCREMENTAL_DIGEST"] = tree_digests[incremental]
-            if cache_enabled:
+            if cache_enabled and node_cacheable:
                 env["BK_INCREMENTAL_WORKSPACE"] = str(
                     Path(cache).resolve() / "incremental" / name / key(family))
         action = key(declaration)
         outputs = [out / value[6:] for value in node["outputs"]]
-        if store is None or not store.get_files(action, outputs):
+        if store is None or not node_cacheable or not store.get_files(action, outputs):
             command = []
             for arg in node["command"]:
                 if arg.startswith("{node:") and arg.endswith("}") and arg.count("{") == 1:
@@ -271,7 +281,7 @@ def build_nodes(profile, config, work, cache, to, cache_enabled, input_records=N
             for output in outputs:
                 if not output.is_file():
                     raise ValueError(f"missing output for {name}: {output}")
-            if store is not None:
+            if store is not None and node_cacheable:
                 store.put_files(action, outputs)
             executed.append(name)
         keys[name], done[name] = action, outputs

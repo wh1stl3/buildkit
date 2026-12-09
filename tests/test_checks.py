@@ -517,3 +517,204 @@ class CheckTests(unittest.TestCase):
             item["kind"] = "source"
             source.unlink()
             self.assertEqual(run(), 1)
+
+    @unittest.skipIf(os.name == "nt", "requires executable shell scripts")
+    def test_version_tool_warns_on_change_and_rejects_missing_or_nonexecutable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tool = root / "driver"
+            tool.write_text("#!/bin/sh\nprintf 'driver 1\\n'\n")
+            tool.chmod(0o755)
+            item = {"path": "driver", "pin": "version", "version": "driver 1"}
+            profile = root / "profile.json"
+            profile.write_text(json.dumps({"nodes": {"one": {"command": ["true"],
+                "inputs": [item], "outputs": ["{out}/result"]}}}))
+
+            def run():
+                output = io.StringIO()
+                with redirect_stdout(output), redirect_stderr(output):
+                    result = main(["check", "inputs", "--profile", str(profile)])
+                return result, output.getvalue()
+
+            result, output = run()
+            self.assertEqual(result, 0, output)
+            self.assertNotIn("WARNING", output)
+            tool.write_text("#!/bin/sh\nprintf 'driver 2\\n'\n")
+            result, output = run()
+            self.assertEqual(result, 0, output)
+            self.assertIn("WARNING tool version mismatch", output)
+            tool.chmod(0o644)
+            result, output = run()
+            self.assertEqual(result, 1)
+            self.assertIn("not executable", output)
+            tool.unlink()
+            result, output = run()
+            self.assertEqual(result, 1)
+            self.assertIn("missing input", output)
+
+    def test_version_directory_marker_and_content_directory_rejection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            directory = root / "headers"
+            directory.mkdir()
+            marker = directory / "VERSION"
+            marker.write_text("one")
+            item = {"path": "headers", "pin": "version",
+                    "marker": {"path": "VERSION", "sha256": hashlib.sha256(b"one").hexdigest()}}
+            profile = root / "profile.json"
+            node = {"command": ["true"], "inputs": [item], "outputs": ["{out}/result"]}
+
+            def run():
+                profile.write_text(json.dumps({"nodes": {"one": node}}))
+                output = io.StringIO()
+                with redirect_stdout(output), redirect_stderr(output), \
+                        patch("bk.checks.input_digest", side_effect=AssertionError("tree hashed")):
+                    result = main(["check", "inputs", "--profile", str(profile)])
+                return result, output.getvalue()
+
+            result, output = run()
+            self.assertEqual(result, 0, output)
+            self.assertNotIn("WARNING", output)
+            marker.write_text("two")
+            result, output = run()
+            self.assertEqual(result, 0, output)
+            self.assertIn("WARNING directory marker mismatch", output)
+            marker.unlink()
+            result, output = run()
+            self.assertEqual(result, 0, output)
+            self.assertIn("WARNING directory marker mismatch", output)
+            node["inputs"] = [{"path": "headers", "pin": "content", "sha256": "0" * 64}]
+            result, output = run()
+            self.assertEqual(result, 1)
+            self.assertIn("content pin is not supported for directories", output)
+            node["inputs"] = [{"path": "missing", "pin": "version"}]
+            result, output = run()
+            self.assertEqual(result, 1)
+            self.assertIn("missing input", output)
+
+    def test_content_source_tree_and_legacy_notice(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source"
+            source.mkdir()
+            (source / "one").write_text("first")
+            sha = input_digest(source)
+            config = {"source_trees": {"xnu": {"path": "source", "pin": "content",
+                                                 "sha256": sha}},
+                      "nodes": {"one": {"command": ["true"], "inputs": [{"tree": "xnu"}],
+                                         "outputs": ["{out}/result"]}}}
+            profile = root / "profile.json"
+
+            def run():
+                profile.write_text(json.dumps(config))
+                output = io.StringIO()
+                with redirect_stdout(output), redirect_stderr(output):
+                    result = main(["check", "inputs", "--profile", str(profile)])
+                return result, output.getvalue()
+
+            result, output = run()
+            self.assertEqual(result, 0, output)
+            self.assertNotIn("NOTE inputs without pin", output)
+            (source / "one").write_text("changed")
+            result, output = run()
+            self.assertEqual(result, 1)
+            self.assertIn("source tree mismatch", output)
+            config["source_trees"]["xnu"].pop("pin")
+            result, output = run()
+            self.assertEqual(result, 1)
+            self.assertIn("source tree mismatch", output)
+            self.assertEqual(output.count("NOTE inputs without pin"), 1)
+
+    def test_content_file_pin_rejects_changed_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "clang"
+            source.write_bytes(b"compiler one")
+            item = {"path": "clang", "pin": "content",
+                    "sha256": hashlib.sha256(b"compiler one").hexdigest()}
+            profile = root / "profile.json"
+            profile.write_text(json.dumps({"nodes": {"one": {"command": ["true"],
+                "inputs": [item], "outputs": ["{out}/result"]}}}))
+
+            def run():
+                output = io.StringIO()
+                with redirect_stdout(output), redirect_stderr(output):
+                    result = main(["check", "inputs", "--profile", str(profile)])
+                return result, output.getvalue()
+
+            result, output = run()
+            self.assertEqual(result, 0, output)
+            source.write_bytes(b"compiler two")
+            result, output = run()
+            self.assertEqual(result, 1)
+            self.assertIn("input mismatch", output)
+            source.unlink()
+            self.assertEqual(run()[0], 1)
+
+    def test_legacy_inventory_version_pin_and_invalid_combinations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profile = root / "profile.json"
+            config = {"root": ".", "inputs": [{"path": os.sys.executable, "pin": "version",
+                                                  "version": "different"}]}
+
+            def run():
+                profile.write_text(json.dumps(config))
+                output = io.StringIO()
+                with redirect_stdout(output), redirect_stderr(output):
+                    result = main(["check", "inputs", "--profile", str(profile)])
+                return result, output.getvalue()
+
+            result, output = run()
+            self.assertEqual(result, 0, output)
+            self.assertIn("WARNING tool version mismatch", output)
+            config["inputs"][0]["sha256"] = "0" * 64
+            result, output = run()
+            self.assertEqual(result, 1)
+            self.assertIn("invalid version pin", output)
+            config["inputs"] = [{"inventory": "inventory.json", "pin": "version"}]
+            result, output = run()
+            self.assertEqual(result, 1)
+            self.assertIn("inventory must be content pinned", output)
+
+    @unittest.skipIf(os.name == "nt", "requires executable shell scripts and symlinks")
+    def test_version_probe_uses_declared_path_and_warns_on_resolved_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tool = root / "real-tool"
+            tool.write_text("#!/bin/sh\nbasename \"$0\"\n")
+            tool.chmod(0o755)
+            (root / "driver").symlink_to(tool)
+            item = {"path": "driver", "pin": "version", "version": "driver",
+                    "resolved_path": str(root / "other")}
+            profile = root / "profile.json"
+            profile.write_text(json.dumps({"nodes": {"one": {"command": ["true"],
+                "inputs": [item], "outputs": ["{out}/result"]}}}))
+            output = io.StringIO()
+            with redirect_stdout(output), redirect_stderr(output):
+                result = main(["check", "inputs", "--profile", str(profile)])
+            self.assertEqual(result, 0, output.getvalue())
+            self.assertIn("WARNING resolved path mismatch", output.getvalue())
+            self.assertNotIn("tool version mismatch", output.getvalue())
+
+    def test_version_pin_cannot_exempt_historical_external_input(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profile = root / "profile.json"
+            provenance = {"source": "image", "generation": "VM", "irreproducible": "VM state"}
+            for style in ("node", "inventory"):
+                for sha in (None, "0" * 64):
+                    with self.subTest(style=style, sha=sha):
+                        item = {"path": "out/old/driver", "pin": "version",
+                                "origin": "external-input", "provenance": provenance}
+                        if sha is not None:
+                            item["sha256"] = sha
+                        config = ({"nodes": {"one": {"command": ["true"], "inputs": [item],
+                                                     "outputs": ["{out}/result"]}}}
+                                  if style == "node" else {"root": ".", "inputs": [item]})
+                        profile.write_text(json.dumps(config))
+                        output = io.StringIO()
+                        with redirect_stdout(output), redirect_stderr(output):
+                            result = main(["check", "inputs", "--profile", str(profile),
+                                           "--deny-history"])
+                        self.assertEqual(result, 1, output.getvalue())

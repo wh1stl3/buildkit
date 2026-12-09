@@ -71,6 +71,46 @@ input kinds must remain pinned. All files actually consumed must still be
 declared; hashing a partial input list does not establish a safe cache key.
 Inputs must remain unchanged while a node is running.
 
+Input declarations may explicitly select a pin level:
+
+- `{"path": "compiler", "pin": "content", "sha256": "..."}` enforces the
+  SHA-256 of a file. Use it for byte-producing tools such as clang, clang++,
+  ld64, mig/migcom and unifdef, and for patches, source files and archives.
+  An explicitly content-pinned ordinary directory is rejected. Whole source
+  trees instead use `source_trees` as described below.
+- `{"path": "/usr/bin/git", "pin": "version", "version": "git version 2.34.1"}`
+  requires an executable file; the optional `version` is compared to the first
+  output line of `path --version`. A mismatch, nonzero exit or timeout warns
+  and continues. The probe runs the declared executable, including during
+  `bk check inputs`, in the host environment without sandboxing.
+  `resolved_path` may specify the expected resolved path; a
+  difference also warns. The file's current digest enters the cache key and
+  manifest but is not compared with a content pin. Use this level for drivers
+  such as python3, git, make, ninja, cmake, patch, llvm-ar and llvm-cxxfilt.
+- `{"path": "/usr/include", "pin": "version"}` requires the directory to
+  exist without walking or hashing its contents. It may declare
+  `"marker": {"path": "relative/file", "sha256": "..."}`; a missing or
+  changed marker warns. Unmarked changes are not detected. `resolved_path` is
+  also supported. `version` and `marker` are respectively for executable
+  files and directories; `sha256` and `bytes` cannot accompany a `version`
+  pin. Nodes using a `version` directory bypass node-cache reads and writes,
+  and do not receive an incremental workspace, because the directory's
+  contents are not in the key. Their manifest digest identifies only the
+  directory path and observed marker, not the tree's contents.
+
+The default when `pin` is absent is **legacy behavior**, with one notice per
+check or build: existing SHA-256 pins, including ordinary directory tree pins,
+remain enforced; existing live source inputs remain live and content-keyed.
+Legacy profile inventories retain their file-size requirements for content
+pins, and the inventory itself must be content-pinned. An external-input
+provenance exemption always requires a content pin. Pin levels also apply to
+individual files in legacy profile inventories.
+
+Version pins and directory markers do not establish byte-for-byte
+reproducibility across hosts. A previously verified baseline is tied to its
+specific environment; a changed host or an undetected directory change requires
+new validation. Declared inputs and version strings do not prove input closure.
+
 An independently supplied file may declare `"origin": "external-input"` and
 `"provenance": {"source": "...", "generation": "...", "irreproducible": "..."}`.
 All three provenance values must be nonempty strings, the field names must match
@@ -87,7 +127,8 @@ hash proves only that its contents are unchanged, not that it was produced indep
 
 A profile may define `source_trees` as a mapping from names to
 `{"path": "...", "sha256": "..."}`; the SHA-256 is optional for a live
-source tree. Node inputs `{"tree": "name"}` and
+source tree. A pinned source tree may add `"pin": "content"` to make its
+existing whole-tree check explicit. Node inputs `{"tree": "name"}` and
 `{"tree": "name", "path": "relative/file"}` refer to the whole tree and one
 contained file or directory respectively. A tree pin, when present, is
 enforced once even for a relative reference; relative inputs contribute their

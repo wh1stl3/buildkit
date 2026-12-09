@@ -10,7 +10,8 @@ from pathlib import Path
 from .cache import CacheCorrupt
 from .delivery import publish, verify
 from .key import digest, input_digest, key
-from .nodes import NODES, external_file_digest, external_input, load_profile, tree_input
+from .nodes import (NODES, PinChecks, external_file_digest, external_input,
+                    load_profile, pin_fields, tree_input)
 from .pipeline import build
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -83,6 +84,7 @@ def historical_path(*paths):
 
 def check_profile_inputs(profile, deny_history=False):
     profile, config = load_profile(profile)
+    pins = PinChecks()
     if "nodes" in config:
         root = (profile.parent / config.get("root", ".")).resolve()
         seen, histories = {}, set()
@@ -91,6 +93,8 @@ def check_profile_inputs(profile, deny_history=False):
             for item in node["inputs"]:
                 if "tree" in item:
                     base, path, tree = tree_input(root, trees, item)
+                    if "pin" not in tree:
+                        pins.legacy()
                     declared = root / tree["path"] / item.get("path", ".")
                     if item["tree"] not in checked_trees:
                         if not base.is_dir():
@@ -105,6 +109,8 @@ def check_profile_inputs(profile, deny_history=False):
                 else:
                     declared = root / item["path"]
                     path = declared.resolve()
+                    if "pin" not in item:
+                        pins.legacy()
                 expected = item.get("sha256")
                 if (path in seen and seen[path] is not None and expected is not None
                         and seen[path] != expected):
@@ -119,6 +125,8 @@ def check_profile_inputs(profile, deny_history=False):
                         actual = external_file_digest(path)
                     except ValueError:
                         actual, invalid_external = None, True
+                elif "pin" in item:
+                    actual = None
                 else:
                     actual = input_digest(path) if present else None
                 approved = external and not invalid_external and actual == expected
@@ -129,7 +137,9 @@ def check_profile_inputs(profile, deny_history=False):
                     histories.add(path)
                 if invalid_external:
                     raise CheckFailure(f"external input is not a file: {item['path']}")
-                if not present or (expected is not None and actual != expected):
+                if "pin" in item:
+                    pins.check(item, path, root)
+                elif not present or (expected is not None and actual != expected):
                     raise CheckFailure(f"missing or mismatched input: {item['path']}")
                 if external:
                     print(f"EXTERNAL {item['path']}")
@@ -145,6 +155,28 @@ def check_profile_inputs(profile, deny_history=False):
     seen, valid_paths, failures, histories = {}, set(), [], set()
 
     def check(entry, field):
+        pin_fields(entry)
+        if "pin" not in entry:
+            pins.legacy()
+        if entry.get("pin") == "version":
+            if field != "path":
+                raise CheckFailure("inventory must be content pinned")
+            name = entry[field]
+            if not isinstance(name, str) or not name:
+                raise CheckFailure(f"invalid input declaration: {entry!r}")
+            declared = root / name
+            path = declared.resolve()
+            seen.setdefault(path, None)
+            if (entry.get("kind") == "legacy" or historical_path(declared, path)) and path not in histories:
+                histories.add(path)
+                print(f"HISTORY {name}")
+            try:
+                pins.check(entry, path, root)
+            except (OSError, ValueError) as exc:
+                failures.append(str(exc))
+                return path, False
+            print(f"OK {name}")
+            return path, True
         name, sha, size = entry[field], entry["sha256"], entry["bytes"]
         if (not isinstance(name, str) or not name or not isinstance(sha, str)
                 or not re.fullmatch(r"[0-9a-f]{64}", sha)
@@ -153,6 +185,8 @@ def check_profile_inputs(profile, deny_history=False):
         external = external_input(entry)
         declared = root / name
         path = declared.resolve()
+        if entry.get("pin") == "content" and path.is_dir():
+            raise CheckFailure(f"content pin is not supported for directories: {name}")
         previous = seen.get(path)
         actual_sha, actual_size = None, None
         if external:

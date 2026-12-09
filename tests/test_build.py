@@ -19,6 +19,119 @@ from bk.pipeline import build, logical_environment
 
 
 class BuildTests(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "requires executable shell scripts")
+    def test_version_driver_change_warns_rebuilds_and_content_change_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            driver = root / "driver"
+            driver.write_text("#!/bin/sh\nprintf 'driver 1\\n'\n")
+            driver.chmod(0o755)
+            source = root / "generator"
+            source.write_text("first")
+            config = {"nodes": {"one": {"command": [sys.executable, "-c",
+                "import pathlib,sys;pathlib.Path(sys.argv[1]).write_text('ok')", "{out}/result"],
+                "inputs": [{"path": "driver", "pin": "version", "version": "driver 1"},
+                           {"path": "generator", "pin": "content", "sha256": digest(source)}],
+                "outputs": ["{out}/result"], "relocatable": True}}}
+            profile = root / "profile.json"
+            profile.write_text(json.dumps(config))
+            _, executed, first = build(profile, "", root / "a/work", root / "cache")
+            self.assertEqual(executed, ["one"])
+            _, executed, warm = build(profile, "", root / "b/work", root / "cache")
+            self.assertEqual(executed, [])
+            self.assertEqual(first, warm)
+            driver.write_text("#!/bin/sh\nprintf 'driver 2\\n'\n")
+            warning = io.StringIO()
+            with redirect_stderr(warning):
+                _, executed, changed = build(profile, "", root / "c/work", root / "cache")
+            self.assertEqual(executed, ["one"])
+            self.assertNotEqual(first, changed)
+            self.assertIn("WARNING tool version mismatch", warning.getvalue())
+            source.write_text("changed")
+            with redirect_stderr(io.StringIO()), self.assertRaisesRegex(ValueError, "input mismatch"):
+                build(profile, "", root / "d/work", root / "cache")
+            source.write_text("first")
+            driver.chmod(0o644)
+            with self.assertRaisesRegex(ValueError, "not executable"):
+                build(profile, "", root / "e/work", root / "cache")
+            driver.unlink()
+            with self.assertRaisesRegex(ValueError, "missing input"):
+                build(profile, "", root / "f/work", root / "cache")
+
+    def test_version_directory_bypasses_cache_and_updates_downstream(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            directory = root / "headers"
+            directory.mkdir()
+            (directory / "header").write_text("first")
+            source = root / "source"
+            source.mkdir()
+            (source / "file").write_text("source")
+            code = ("import os,pathlib,sys;"
+                    "pathlib.Path(sys.argv[1]).write_text("
+                    "pathlib.Path(sys.argv[2]).read_text()+"
+                    "os.environ.get('BK_INCREMENTAL_WORKSPACE','off'))")
+            copy = ("import pathlib,sys;"
+                    "pathlib.Path(sys.argv[1]).write_text(pathlib.Path(sys.argv[2]).read_text())")
+            config = {"source_trees": {"xnu": {"path": "source", "pin": "content",
+                                                 "sha256": input_digest(source)}},
+                      "nodes": {
+                          "one": {"command": [sys.executable, "-c", code, "{out}/result",
+                                              str(directory / "header")],
+                                  "inputs": [{"tree": "xnu"},
+                                             {"path": "headers", "pin": "version"}],
+                                  "outputs": ["{out}/result"], "relocatable": True,
+                                  "incremental_tree": "xnu"},
+                          "two": {"command": [sys.executable, "-c", copy, "{out}/result",
+                                              "{node:one}"],
+                                  "inputs": [{"node": "one"}], "outputs": ["{out}/result"],
+                                  "relocatable": True}}}
+            profile = root / "profile.json"
+            profile.write_text(json.dumps(config))
+            first, executed, _ = build(profile, "", root / "a/work", root / "cache")
+            self.assertEqual(executed, ["one", "two"])
+            self.assertEqual(first["two"][0].read_text(), "firstoff")
+            _, executed, _ = build(profile, "", root / "b/work", root / "cache")
+            self.assertEqual(executed, ["one"])
+            (directory / "header").write_text("changed")
+            last, executed, _ = build(profile, "", root / "c/work", root / "cache")
+            self.assertEqual(executed, ["one", "two"])
+            self.assertEqual(last["two"][0].read_text(), "changedoff")
+
+    def test_content_directory_rejected_and_legacy_json_notice_is_stderr(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            directory = root / "directory"
+            directory.mkdir()
+            source = root / "source"
+            source.write_text("content")
+            node = {"command": [sys.executable, "-c",
+                                "import pathlib,sys;pathlib.Path(sys.argv[1]).write_text('ok')",
+                                "{out}/result"],
+                    "inputs": [{"path": "directory", "pin": "content", "sha256": "0" * 64}],
+                    "outputs": ["{out}/result"]}
+            profile = root / "profile.json"
+            profile.write_text(json.dumps({"nodes": {"one": node}}))
+            with self.assertRaisesRegex(ValueError, "content pin is not supported for directories"):
+                build(profile, "", root / "work", root / "cache")
+            node["inputs"] = [{"path": "source", "sha256": digest(source)},
+                              {"path": "source", "sha256": digest(source)}]
+            profile.write_text(json.dumps({"nodes": {"one": node}}))
+            result = subprocess.run([sys.executable, "-B", "-m", "bk", "build",
+                                     "--profile", str(profile), "--json"],
+                                    cwd=root, env={**os.environ, "PYTHONPATH": str(ROOT)},
+                                    text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["executed"], ["one"])
+            self.assertEqual(result.stderr.count("NOTE inputs without pin"), 1)
+            source.write_text("changed")
+            result = subprocess.run([sys.executable, "-B", "-m", "bk", "build",
+                                     "--profile", str(profile), "--json"],
+                                    cwd=root, env={**os.environ, "PYTHONPATH": str(ROOT)},
+                                    text=True, capture_output=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("input mismatch for one", result.stderr)
+
     def assert_external_nonfile_rejected(self, root, source, sha):
         profile = root / "profile.json"
         item = {"path": str(source), "sha256": sha, "origin": "external-input",
