@@ -102,12 +102,23 @@ Input declarations may explicitly select a pin level:
 - `{"path": "/usr/include", "pin": "tree", "sha256": "..."}` requires a
   directory and a baseline tree digest calculated with `bk.key.input_digest`,
   the same algorithm as `source_trees`. A changed digest warns and continues;
-  a missing directory fails. The observed digest is recorded in the delivery
-  manifest, but this directory is excluded from action-key inputs. Nodes with
-  such a directory bypass node-cache reads and writes and do not receive an
-  incremental workspace. Entries include names, file contents, modes and
-  symlink targets, but symlinks are not followed, so changes within a linked
-  directory are not detected.
+  a missing directory fails. The observed digest enters the action key and the
+  delivery manifest. An unchanged digest allows a cache hit; a change selects a
+  new action and incremental-workspace family. With a previous cached
+  observation, returning to the baseline also warns. Entries include names, file
+  contents, modes and symlink targets, but symlinks are not followed, so changes
+  within a linked directory are not detected.
+
+With caching enabled, tree pins on POSIX use `.bk-cache/tree-digests` to reuse
+individual file digests across builds. Every check still walks the whole tree
+and reads directory entries and symlink targets. A file is rehashed if its
+device, inode, mode, size, modification time or change time differs; a timestamp
+change alone does not change the tree digest when the bytes and modes are the
+same. This optimization relies on the filesystem reporting those metadata changes
+reliably; metadata-preserving changes or an untrusted sidecar can produce a stale
+digest. `--cache=off` and `bk check inputs` hash the complete tree without the
+sidecar; non-POSIX builds also hash it fully. The sidecar is not used when its
+cache directory lies within the input tree.
 
 The default when `pin` is absent is **legacy behavior**, with one notice per
 check or build: existing SHA-256 pins, including ordinary directory tree pins,

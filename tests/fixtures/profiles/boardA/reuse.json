@@ -1,1 +1,1 @@
-{"source_pin":"fixture-source-v1","mechanism_pin":"e272e4cac7185d77ed19bf3d53a088fa91a835636e22775ae7f3f64cefacdba0","glue":"glue.py","inputs":{"prepare":"prepare.txt","definition":"definition.txt","payload":"payload.txt","firmware":"firmware.txt","bootimg":"bootimg.txt"}}
+{"source_pin":"fixture-source-v1","mechanism_pin":"28848a0b0bc6e0e382b7fb4ff525a15698cc5b84f47ca82382b4c7dae4ac397d","glue":"glue.py","inputs":{"prepare":"prepare.txt","definition":"definition.txt","payload":"payload.txt","firmware":"firmware.txt","bootimg":"bootimg.txt"}}

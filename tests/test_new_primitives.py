@@ -1,10 +1,12 @@
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from bk.cache import Cache, CacheCorrupt
-from bk.key import digest, key
+from bk.key import TreeDigestCache, digest, input_digest, key
 from bk.manifest import validate
 
 
@@ -14,6 +16,61 @@ class PrimitiveTests(unittest.TestCase):
         self.assertNotEqual(key({"a": [2]}), key({"a": [3]}))
         with self.assertRaises(ValueError):
             key({"invalid": float("nan")})
+
+    @unittest.skipUnless(os.name == "posix", "metadata cache requires POSIX change time")
+    def test_tree_digest_cache_rechecks_nested_metadata_and_content(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tree = root / "tree"
+            nested = tree / "nested"
+            nested.mkdir(parents=True)
+            header = nested / "header"
+            header.write_text("first")
+            other = nested / "other"
+            other.write_text("other")
+            cache = root / "cache"
+            expected = input_digest(tree)
+            with mock.patch("bk.key.digest", wraps=digest) as hashed:
+                self.assertEqual(TreeDigestCache(cache).digest(tree), expected)
+                self.assertEqual(hashed.call_count, 2)
+            with mock.patch("bk.key.digest", wraps=digest) as hashed:
+                self.assertEqual(TreeDigestCache(cache).digest(tree), expected)
+                hashed.assert_not_called()
+
+            info = header.stat()
+            os.utime(header, ns=(info.st_atime_ns, info.st_mtime_ns + 2_000_000_000))
+            with mock.patch("bk.key.digest", wraps=digest) as hashed:
+                self.assertEqual(TreeDigestCache(cache).digest(tree), expected)
+                hashed.assert_called_once_with(header)
+
+            info = header.stat()
+            header.write_text("other")
+            os.utime(header, ns=(info.st_atime_ns, info.st_mtime_ns))
+            self.assertNotEqual(header.stat().st_ctime_ns, info.st_ctime_ns)
+            changed = input_digest(tree)
+            self.assertNotEqual(changed, expected)
+            with mock.patch("bk.key.digest", wraps=digest) as hashed:
+                self.assertEqual(TreeDigestCache(cache).digest(tree), changed)
+                hashed.assert_called_once_with(header)
+
+            extra = nested / "extra"
+            extra.write_text("new")
+            self.assertEqual(TreeDigestCache(cache).digest(tree), input_digest(tree))
+            extra.unlink()
+            other.chmod(other.stat().st_mode ^ 0o100)
+            self.assertEqual(TreeDigestCache(cache).digest(tree), input_digest(tree))
+            link = nested / "link"
+            link.symlink_to("header")
+            self.assertEqual(TreeDigestCache(cache).digest(tree), input_digest(tree))
+            link.unlink()
+            link.symlink_to("other")
+            self.assertEqual(TreeDigestCache(cache).digest(tree), input_digest(tree))
+            for record in cache.glob("*.json"):
+                record.write_text("invalid")
+            with mock.patch("bk.key.digest", wraps=digest) as hashed:
+                restored = TreeDigestCache(cache).digest(tree)
+                self.assertEqual(hashed.call_count, 2)
+            self.assertEqual(restored, input_digest(tree))
 
     def test_manifest_requires_five_fields_and_safe_digest_names(self):
         record = {"name": "source/file", "sha256": "a" * 64}

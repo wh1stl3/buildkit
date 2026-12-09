@@ -67,8 +67,9 @@ def pin_fields(item, tree=False):
 
 
 class PinChecks:
-    def __init__(self):
+    def __init__(self, tree_cache=None):
         self.notified = False
+        self.tree_cache = tree_cache
 
     def legacy(self):
         if not self.notified:
@@ -95,11 +96,15 @@ class PinChecks:
         if item["pin"] == "tree":
             if not path.is_dir():
                 raise ValueError(f"tree input is not a directory: {item['path']}")
-            actual = input_digest(path)
+            actual = (self.tree_cache.digest(path) if self.tree_cache is not None
+                      else input_digest(path))
             if actual != item["sha256"]:
                 print(f"WARNING directory tree mismatch: {item['path']}: "
                       f"{actual} != {item['sha256']}", file=sys.stderr)
-            return actual, False
+            elif self.tree_cache is not None and self.tree_cache.changes.get(path):
+                print(f"WARNING directory tree changed: {item['path']}: "
+                      f"{self.tree_cache.changes[path]} -> {actual}", file=sys.stderr)
+            return actual, True
         if path.is_dir():
             if "version" in item:
                 raise ValueError(f"directory cannot specify a tool version: {item['path']}")

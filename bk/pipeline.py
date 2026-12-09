@@ -8,7 +8,7 @@ import tempfile
 from pathlib import Path
 
 from .cache import Cache
-from .key import digest, input_digest, key
+from .key import TreeDigestCache, digest, input_digest, key
 from .nodes import NODES, PinChecks, external_file_digest, external_input, load_profile, tree_input
 
 
@@ -169,7 +169,7 @@ def build_nodes(profile, config, work, cache, to, cache_enabled, input_records=N
     store = Cache(Path(cache) / "profile-nodes") if cache_enabled else None
     done, executed, keys = {}, [], {}
     trees, tree_digests = config.get("source_trees", {}), {}
-    pins = PinChecks()
+    pins = PinChecks(TreeDigestCache(Path(cache) / "tree-digests") if cache_enabled else None)
 
     def visit(name):
         if name in done:
@@ -237,9 +237,8 @@ def build_nodes(profile, config, work, cache, to, cache_enabled, input_records=N
         if executable is None or not Path(executable).is_file():
             raise ValueError(f"tool not found for {name}: {program}")
         executable = str(Path(executable).resolve())
-        keyed_inputs = [item for item in inputs if item.get("pin") != "tree"]
         declaration = {"node": name, "command": node["command"], "cwd": str(cwd),
-                       "outputs": node["outputs"], "inputs": keyed_inputs,
+                       "outputs": node["outputs"], "inputs": inputs,
                        "toolchain": {"executable": executable, "sha256": digest(executable),
                                      "identifier": config.get("toolchain")},
                        "parameters": config.get("parameters", {}),
@@ -251,7 +250,7 @@ def build_nodes(profile, config, work, cache, to, cache_enabled, input_records=N
             family["inputs"] = [
                 {**item, "sha256": "{incremental-tree}"}
                 if item.get("tree") == incremental and item.get("relative") == "."
-                else item for item in keyed_inputs
+                else item for item in inputs
             ]
             env["BK_INCREMENTAL_SOURCE"] = str((root / trees[incremental]["path"]).resolve())
             env["BK_INCREMENTAL_DIGEST"] = tree_digests[incremental]

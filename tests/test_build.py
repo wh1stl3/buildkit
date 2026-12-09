@@ -11,7 +11,6 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from bk.cache import Cache
 from bk.checks import PROFILES, ROOT
 from bk.cli import main
 from bk.delivery import verify
@@ -99,7 +98,7 @@ class BuildTests(unittest.TestCase):
             self.assertEqual(executed, ["one", "two"])
             self.assertEqual(last["two"][0].read_text(), "changedoff")
 
-    def test_tree_pin_warns_but_bypasses_cache_and_incremental_workspace(self):
+    def test_tree_pin_keys_cache_and_incremental_workspace(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             directory = root / "headers"
@@ -110,14 +109,14 @@ class BuildTests(unittest.TestCase):
             source = root / "source"
             source.mkdir()
             (source / "file").write_text("source")
-            code = ("import os,pathlib,sys;"
-                    "pathlib.Path(sys.argv[1]).write_text("
-                    "pathlib.Path(sys.argv[2]).read_text()+"
-                    "os.environ.get('BK_INCREMENTAL_WORKSPACE','off'))")
+            code = ("import json,os,pathlib,sys;"
+                    "pathlib.Path(sys.argv[1]).write_text(json.dumps({"
+                    "'header':pathlib.Path(sys.argv[2]).read_text(),"
+                    "'workspace':os.environ.get('BK_INCREMENTAL_WORKSPACE','off'),"
+                    "'source_digest':os.environ['BK_INCREMENTAL_DIGEST']}))")
             copy = ("import pathlib,sys;"
                     "pathlib.Path(sys.argv[1]).write_text(pathlib.Path(sys.argv[2]).read_text())")
-            config = {"source_trees": {"xnu": {"path": "source", "pin": "content",
-                                                 "sha256": input_digest(source)}},
+            config = {"source_trees": {"xnu": {"path": "source"}},
                       "nodes": {
                           "one": {"command": [sys.executable, "-c", code, "{out}/result",
                                               str(header)],
@@ -137,18 +136,23 @@ class BuildTests(unittest.TestCase):
             first, executed, first_keys = build(profile, "", root / "a/work", cache,
                                                 input_records=records)
             self.assertEqual(executed, ["one", "two"])
-            self.assertEqual(first["two"][0].read_text(), "firstoff")
+            first_result = json.loads(first["two"][0].read_text())
+            self.assertEqual(first_result["header"], "first")
+            self.assertNotEqual(first_result["workspace"], "off")
             self.assertEqual(records[1], {"name": "one-1", "sha256": baseline})
-            self.assertFalse((cache / "profile-nodes" / first_keys["one"]).exists())
-            self.assertFalse((cache / "incremental").exists())
+            self.assertTrue((cache / "profile-nodes" / first_keys["one"]).exists())
 
-            poison = root / "poison"
-            poison.write_text("cached")
-            Cache(cache / "profile-nodes").put_files(first_keys["one"], [poison])
             warm, executed, warm_keys = build(profile, "", root / "b/work", cache)
-            self.assertEqual(executed, ["one"])
-            self.assertEqual(warm["two"][0].read_text(), "firstoff")
+            self.assertEqual(executed, [])
+            self.assertEqual(json.loads(warm["two"][0].read_text()), first_result)
             self.assertEqual(first_keys, warm_keys)
+
+            info = header.stat()
+            os.utime(header, ns=(info.st_atime_ns, info.st_mtime_ns + 2_000_000_000))
+            touched, executed, touched_keys = build(profile, "", root / "touch/work", cache)
+            self.assertEqual(executed, [])
+            self.assertEqual(touched_keys, first_keys)
+            self.assertEqual(json.loads(touched["two"][0].read_text()), first_result)
 
             header.write_text("changed")
             actual = input_digest(directory)
@@ -158,12 +162,42 @@ class BuildTests(unittest.TestCase):
                 last, executed, last_keys = build(profile, "", root / "c/work", cache,
                                                   input_records=records)
             self.assertEqual(executed, ["one", "two"])
-            self.assertEqual(last["two"][0].read_text(), "changedoff")
-            self.assertEqual(first_keys["one"], last_keys["one"])
+            last_result = json.loads(last["two"][0].read_text())
+            self.assertEqual(last_result["header"], "changed")
+            self.assertNotEqual(first_result["workspace"], last_result["workspace"])
+            self.assertNotEqual(first_keys["one"], last_keys["one"])
             self.assertEqual(records[1], {"name": "one-1", "sha256": actual})
             self.assertIn("WARNING directory tree mismatch", warning.getvalue())
             self.assertIn(actual, warning.getvalue())
             self.assertIn(baseline, warning.getvalue())
+
+            (source / "file").write_text("changed source")
+            with redirect_stderr(io.StringIO()):
+                incremental, executed, incremental_keys = build(
+                    profile, "", root / "incremental/work", cache)
+            incremental_result = json.loads(incremental["two"][0].read_text())
+            self.assertEqual(executed, ["one", "two"])
+            self.assertNotEqual(last_keys["one"], incremental_keys["one"])
+            self.assertEqual(last_result["workspace"], incremental_result["workspace"])
+            self.assertNotEqual(last_result["source_digest"], incremental_result["source_digest"])
+            cache_before = {p.relative_to(cache): digest(p)
+                            for p in cache.rglob("*") if p.is_file()}
+            with redirect_stderr(io.StringIO()):
+                cold, executed, _ = build(profile, "", root / "cold/work", cache,
+                                          cache_enabled=False)
+            self.assertEqual(executed, ["one", "two"])
+            self.assertEqual(json.loads(cold["two"][0].read_text())["workspace"], "off")
+            self.assertEqual(cache_before, {p.relative_to(cache): digest(p)
+                                           for p in cache.rglob("*") if p.is_file()})
+
+            header.write_text("first")
+            warning = io.StringIO()
+            with redirect_stderr(warning):
+                restored, executed, restored_keys = build(profile, "", root / "restore/work", cache)
+            self.assertEqual(executed, ["one", "two"])
+            self.assertNotEqual(incremental_keys["one"], restored_keys["one"])
+            self.assertEqual(json.loads(restored["two"][0].read_text())["header"], "first")
+            self.assertIn("WARNING directory tree changed: headers:", warning.getvalue())
 
             header.unlink()
             directory.rmdir()
@@ -193,6 +227,10 @@ class BuildTests(unittest.TestCase):
             self.assertEqual(first.returncode, 0, first.stderr)
             self.assertEqual(verify(root / "out/current")["inputs"],
                              [{"name": "one-0", "sha256": baseline}])
+            warm = subprocess.run(command, cwd=root, env=env, text=True, capture_output=True)
+            self.assertEqual(warm.returncode, 0, warm.stderr)
+            self.assertEqual(json.loads(warm.stdout)["executed"], [])
+            self.assertEqual(json.loads(warm.stdout)["reused"], ["one"])
             header.write_text("changed")
             changed = subprocess.run(command, cwd=root, env=env, text=True, capture_output=True)
             self.assertEqual(changed.returncode, 0, changed.stderr)
