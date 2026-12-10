@@ -52,11 +52,54 @@ class BuildTests(unittest.TestCase):
                 build(profile, "", root / "d/work", root / "cache")
             source.write_text("first")
             driver.chmod(0o644)
-            with self.assertRaisesRegex(ValueError, "not executable"):
-                build(profile, "", root / "e/work", root / "cache")
+            warning = io.StringIO()
+            with redirect_stderr(warning):
+                _, executed, unchanged = build(profile, "", root / "e/work", root / "cache")
+            self.assertEqual(executed, [])
+            self.assertEqual(unchanged, changed)
+            self.assertIn("WARNING file version unavailable", warning.getvalue())
             driver.unlink()
             with self.assertRaisesRegex(ValueError, "missing input"):
                 build(profile, "", root / "f/work", root / "cache")
+
+    @unittest.skipIf(os.name == "nt", "requires Unix file modes")
+    def test_version_library_warns_and_content_changes_invalidate_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            library = root / "libexample.so.1"
+            library.write_bytes(b"library1")
+            library.chmod(0o644)
+            profile = root / "profile.json"
+            profile.write_text(json.dumps({"nodes": {"one": {
+                "command": [sys.executable, "-c",
+                            "import pathlib,sys;pathlib.Path(sys.argv[1]).write_bytes("
+                            "pathlib.Path(sys.argv[2]).read_bytes())",
+                            "{out}/result", str(library)],
+                "inputs": [{"path": library.name, "pin": "version", "bytes": 8}],
+                "outputs": ["{out}/result"], "relocatable": True}}}))
+            warning = io.StringIO()
+            with redirect_stderr(warning):
+                first, executed, first_keys = build(profile, "", root / "a/work", root / "cache")
+                self.assertEqual(executed, ["one"])
+                self.assertEqual(first["one"][0].read_bytes(), b"library1")
+                _, executed, warm_keys = build(profile, "", root / "b/work", root / "cache")
+                self.assertEqual(executed, [])
+                self.assertEqual(first_keys, warm_keys)
+                library.write_bytes(b"library2")
+                changed, executed, changed_keys = build(profile, "", root / "c/work", root / "cache")
+            self.assertEqual(executed, ["one"])
+            self.assertEqual(changed["one"][0].read_bytes(), b"library2")
+            self.assertNotEqual(first_keys, changed_keys)
+            self.assertIn("WARNING file version unavailable", warning.getvalue())
+            library.write_bytes(b"changed size")
+            warning = io.StringIO()
+            with redirect_stderr(warning):
+                _, executed, _ = build(profile, "", root / "d/work", root / "cache")
+            self.assertEqual(executed, ["one"])
+            self.assertIn("WARNING file size mismatch", warning.getvalue())
+            library.unlink()
+            with self.assertRaisesRegex(ValueError, "missing input"):
+                build(profile, "", root / "e/work", root / "cache")
 
     def test_version_directory_bypasses_cache_and_updates_downstream(self):
         with tempfile.TemporaryDirectory() as tmp:

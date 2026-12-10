@@ -4,6 +4,7 @@ import json
 import ntpath
 import os
 import shutil
+import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -519,7 +520,7 @@ class CheckTests(unittest.TestCase):
             self.assertEqual(run(), 1)
 
     @unittest.skipIf(os.name == "nt", "requires executable shell scripts")
-    def test_version_tool_warns_on_change_and_rejects_missing_or_nonexecutable(self):
+    def test_version_tool_warns_on_change_and_rejects_missing(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             tool = root / "driver"
@@ -545,12 +546,140 @@ class CheckTests(unittest.TestCase):
             self.assertIn("WARNING tool version mismatch", output)
             tool.chmod(0o644)
             result, output = run()
-            self.assertEqual(result, 1)
-            self.assertIn("not executable", output)
+            self.assertEqual(result, 0, output)
+            self.assertIn("WARNING file version unavailable", output)
             tool.unlink()
             result, output = run()
             self.assertEqual(result, 1)
             self.assertIn("missing input", output)
+
+    @unittest.skipIf(os.name == "nt", "requires Unix file modes")
+    def test_version_nonexecutable_file_warns_and_checks_optional_size(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            library = root / "libexample.so.1"
+            library.write_bytes(b"library1")
+            library.chmod(0o644)
+            item = {"path": library.name, "pin": "version", "version": "example 1",
+                    "bytes": 8, "resolved_path": str(library)}
+            profile = root / "profile.json"
+
+            def run(style):
+                config = ({"nodes": {"one": {"command": ["true"], "inputs": [item],
+                                              "outputs": ["{out}/result"]}}}
+                          if style == "node" else {"root": ".", "inputs": [item]})
+                profile.write_text(json.dumps(config))
+                output = io.StringIO()
+                with redirect_stdout(output), redirect_stderr(output), \
+                        patch("bk.nodes.subprocess.run", side_effect=AssertionError("file executed")):
+                    result = main(["check", "inputs", "--profile", str(profile)])
+                return result, output.getvalue()
+
+            for style in ("node", "inventory"):
+                with self.subTest(style=style):
+                    library.write_bytes(b"library1")
+                    result, output = run(style)
+                    self.assertEqual(result, 0, output)
+                    self.assertIn("WARNING file version unavailable", output)
+                    self.assertIn("bytes=8", output)
+                    self.assertNotIn("file size mismatch", output)
+                    library.write_bytes(b"library2")
+                    result, output = run(style)
+                    self.assertEqual(result, 0, output)
+                    self.assertIn("WARNING file version unavailable", output)
+                    library.write_bytes(b"changed size")
+                    result, output = run(style)
+                    self.assertEqual(result, 0, output)
+                    self.assertIn("WARNING file size mismatch", output)
+                    self.assertIn("12 != 8", output)
+                    library.unlink()
+                    result, output = run(style)
+                    self.assertEqual(result, 1, output)
+                    self.assertIn("missing input", output)
+
+    @unittest.skipIf(os.name == "nt", "requires Unix file modes")
+    def test_version_unexecutable_format_warns_without_rejecting_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            library = root / "libexample.so.1"
+            library.write_bytes(b"not an executable format")
+            library.chmod(0o755)
+            profile = root / "profile.json"
+            profile.write_text(json.dumps({"nodes": {"one": {"command": ["true"],
+                "inputs": [{"path": library.name, "pin": "version", "version": "1"}],
+                "outputs": ["{out}/result"]}}}))
+            output = io.StringIO()
+            with redirect_stdout(output), redirect_stderr(output):
+                result = main(["check", "inputs", "--profile", str(profile)])
+            self.assertEqual(result, 0, output.getvalue())
+            self.assertIn("WARNING file version unavailable", output.getvalue())
+
+    @unittest.skipIf(os.name == "nt", "requires Unix file modes")
+    def test_version_tool_nonzero_timeout_and_missing_interpreter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tool = root / "driver"
+            tool.write_text("#!/bin/sh\nprintf 'driver 1\\n'\n")
+            tool.chmod(0o755)
+            profile = root / "profile.json"
+            profile.write_text(json.dumps({"nodes": {"one": {"command": ["true"],
+                "inputs": [{"path": "driver", "pin": "version", "version": "driver 1"}],
+                "outputs": ["{out}/result"]}}}))
+            cases = ((subprocess.CompletedProcess(["driver"], 1, "driver 1\n", ""),
+                      None, 0, "WARNING tool version mismatch"),
+                     (None, subprocess.TimeoutExpired("driver", 5), 0,
+                      "WARNING tool version timed out"),
+                     (None, FileNotFoundError(2, "missing interpreter"), 1,
+                      "tool is not executable"))
+            for completed, error, expected, message in cases:
+                with self.subTest(message=message):
+                    output = io.StringIO()
+                    with redirect_stdout(output), redirect_stderr(output), \
+                            patch("bk.nodes.subprocess.run", return_value=completed,
+                                  side_effect=error):
+                        result = main(["check", "inputs", "--profile", str(profile)])
+                    self.assertEqual(result, expected, output.getvalue())
+                    self.assertIn(message, output.getvalue())
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "requires FIFO support")
+    def test_version_pin_rejects_special_file_before_hashing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            os.mkfifo(root / "pipe")
+            profile = root / "profile.json"
+            profile.write_text(json.dumps({"nodes": {"one": {"command": ["true"],
+                "inputs": [{"path": "pipe", "pin": "version"}],
+                "outputs": ["{out}/result"]}}}))
+            output = io.StringIO()
+            with redirect_stdout(output), redirect_stderr(output), \
+                    patch("bk.nodes.digest", side_effect=AssertionError("FIFO hashed")):
+                result = main(["check", "inputs", "--profile", str(profile)])
+            self.assertEqual(result, 1, output.getvalue())
+            self.assertIn("version input is not a regular file", output.getvalue())
+
+    def test_version_size_requires_nonnegative_integer_and_a_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "headers").mkdir()
+            profile = root / "profile.json"
+            for size in (-1, True, "8", 1.5, None):
+                with self.subTest(size=size):
+                    profile.write_text(json.dumps({"nodes": {"one": {"command": ["true"],
+                        "inputs": [{"path": "headers", "pin": "version", "bytes": size}],
+                        "outputs": ["{out}/result"]}}}))
+                    output = io.StringIO()
+                    with redirect_stdout(output), redirect_stderr(output):
+                        result = main(["check", "inputs", "--profile", str(profile)])
+                    self.assertEqual(result, 1, output.getvalue())
+                    self.assertIn("invalid version pin size", output.getvalue())
+            profile.write_text(json.dumps({"nodes": {"one": {"command": ["true"],
+                "inputs": [{"path": "headers", "pin": "version", "bytes": 0}],
+                "outputs": ["{out}/result"]}}}))
+            output = io.StringIO()
+            with redirect_stdout(output), redirect_stderr(output):
+                result = main(["check", "inputs", "--profile", str(profile)])
+            self.assertEqual(result, 1, output.getvalue())
+            self.assertIn("directory cannot specify", output.getvalue())
 
     def test_version_directory_marker_and_content_directory_rejection(self):
         with tempfile.TemporaryDirectory() as tmp:

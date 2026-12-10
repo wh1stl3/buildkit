@@ -79,22 +79,27 @@ Input declarations may explicitly select a pin level:
   An explicitly content-pinned ordinary directory is rejected. Whole source
   trees instead use `source_trees` as described below.
 - `{"path": "/usr/bin/git", "pin": "version", "version": "git version 2.34.1"}`
-  requires an executable file. The optional `version` is compared to the first
-  output line of `path --version` if it matches, otherwise to the first line
-  containing a dotted version number, or to the first line if there is none.
-  A mismatch, nonzero exit or timeout warns and continues. The probe runs the
-  declared executable, including during `bk check inputs`, in the host
-  environment without sandboxing.
+  accepts a regular file. For an executable, the optional `version` is compared
+  to the first output line of `path --version` if it matches, otherwise to the
+  first line containing a dotted version number, or to the first line if none.
+  A mismatch, nonzero exit or timeout warns and continues. A non-executable file
+  or unexecutable format warns that version information is unavailable and is
+  not rejected; no generic library version is inferred. Optional `bytes`
+  specifies a baseline size; a mismatch also warns. The probe runs executable
+  files, including during `bk check inputs`, in the host environment without
+  sandboxing.
   `resolved_path` may specify the expected resolved path; a
   difference also warns. The file's current digest enters the cache key and
-  manifest but is not compared with a content pin. Use this level for drivers
-  such as python3, git, make, ninja, cmake, patch, llvm-ar and llvm-cxxfilt.
+  manifest but is not compared with a content pin. An unavailable-version
+  warning does not identify same-sized content changes, though they select a
+  different cache key. Use this level for drivers such as python3, git, make,
+  ninja, cmake, patch, llvm-ar and llvm-cxxfilt.
 - `{"path": "/usr/include", "pin": "version"}` requires the directory to
   exist without walking or hashing its contents. It may declare
   `"marker": {"path": "relative/file", "sha256": "..."}`; a missing or
   changed marker warns. Unmarked changes are not detected. `resolved_path` is
-  also supported. `version` and `marker` are respectively for executable
-  files and directories; `sha256` and `bytes` cannot accompany a `version`
+  also supported. `version` and `bytes` are for files, and `marker` is for
+  directories; `sha256` cannot accompany a `version`
   pin. Nodes using a `version` directory bypass node-cache reads and writes,
   and do not receive an incremental workspace, because the directory's
   contents are not in the key. Their manifest digest identifies only the

@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+import errno
 import json
 import os
 import re
@@ -49,8 +50,10 @@ def pin_fields(item, tree=False):
                 or any(field in item for field in ("version", "resolved_path", "marker"))):
             raise ValueError(f"invalid content pin: {item!r}")
         return
-    if "sha256" in item or "bytes" in item or "origin" in item or "provenance" in item:
+    if "sha256" in item or "origin" in item or "provenance" in item:
         raise ValueError(f"invalid version pin: {item!r}")
+    if "bytes" in item and (type(item["bytes"]) is not int or item["bytes"] < 0):
+        raise ValueError(f"invalid version pin size: {item!r}")
     for field in ("version", "resolved_path"):
         if field in item and (not isinstance(item[field], str) or not item[field].strip()):
             raise ValueError(f"invalid {field}: {item!r}")
@@ -106,7 +109,7 @@ class PinChecks:
                       f"{self.tree_cache.changes[path]} -> {actual}", file=sys.stderr)
             return actual, True
         if path.is_dir():
-            if "version" in item:
+            if "version" in item or "bytes" in item:
                 raise ValueError(f"directory cannot specify a tool version: {item['path']}")
             marker_digest = None
             if "marker" in item:
@@ -125,13 +128,25 @@ class PinChecks:
             return key({"directory": str(path), "marker": marker_digest}), False
         if "marker" in item:
             raise ValueError(f"directory marker on non-directory: {item['path']}")
-        if not path.is_file() or not os.access(path, os.X_OK):
-            raise ValueError(f"tool is missing or not executable: {item['path']}")
+        if not path.is_file():
+            raise ValueError(f"version input is not a regular file: {item['path']}")
+        size = path.stat().st_size
+        if "bytes" in item and size != item["bytes"]:
+            print(f"WARNING file size mismatch: {item['path']}: "
+                  f"{size} != {item['bytes']}", file=sys.stderr)
+        if not os.access(path, os.X_OK):
+            print(f"WARNING file version unavailable: {item['path']} "
+                  f"(not executable, bytes={size})", file=sys.stderr)
+            return digest(path), True
         if "version" in item:
             try:
                 result = subprocess.run([str(root / item["path"]), "--version"], capture_output=True,
                                         text=True, errors="replace", timeout=5)
             except OSError as exc:
+                if exc.errno in (errno.ENOEXEC, errno.EACCES) or getattr(exc, "winerror", None) == 193:
+                    print(f"WARNING file version unavailable: {item['path']} "
+                          f"(not executable, bytes={size})", file=sys.stderr)
+                    return digest(path), True
                 raise ValueError(f"tool is not executable: {item['path']}: {exc}") from exc
             except subprocess.TimeoutExpired:
                 print(f"WARNING tool version timed out: {item['path']}", file=sys.stderr)
@@ -253,8 +268,8 @@ def load_profile(path):
                        {"path", "kind"}, {"path", "sha256", "origin", "provenance"},
                        {"path", "sha256", "kind", "origin", "provenance"})
                    or (item.get("pin") == "version"
-                       and set(item) <= {"path", "kind", "pin", "version",
-                                          "resolved_path", "marker"})
+                       and set(item) <= {"path", "kind", "pin", "version", "bytes",
+                                           "resolved_path", "marker"})
                    or (item.get("pin") == "tree"
                        and set(item) <= {"path", "kind", "pin", "sha256",
                                           "resolved_path"}))
