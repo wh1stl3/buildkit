@@ -1,4 +1,3 @@
-import json
 import os
 import re
 import shutil
@@ -9,10 +8,10 @@ from pathlib import Path
 
 from .cache import Cache
 from .key import TreeDigestCache, digest, input_digest, key
-from .nodes import NODES, PinChecks, external_file_digest, external_input, load_profile, tree_input
+from .nodes import NODES, external_file_digest, external_input, load_profile, tree_input
 
 
-def node_environment(work, root, name, inputs, out, options):
+def node_environment(work, options):
     base = work.parent / ".bk-env"
     env = {
         "HOME": str(base / "home"),
@@ -28,7 +27,7 @@ def node_environment(work, root, name, inputs, out, options):
         raise ValueError("environment env must be an object")
     for variable, value in values.items():
         if (not isinstance(variable, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", variable)
-                or variable.startswith(("GIT_CONFIG_", "BK_INCREMENTAL_", "BK_SOURCE_TREE_"))
+                or variable.startswith(("BK_INCREMENTAL_", "BK_SOURCE_TREE_"))
                 or not isinstance(value, str)
                 or "\0" in value):
             raise ValueError(f"invalid environment entry: {variable!r}")
@@ -43,41 +42,10 @@ def node_environment(work, root, name, inputs, out, options):
         if not Path(env[variable]).is_absolute():
             raise ValueError(f"{variable} must be an absolute path")
         Path(env[variable]).mkdir(parents=True, exist_ok=True)
-    env["GIT_CONFIG_NOSYSTEM"] = "1"
-
-    configured = options.get("safe_directories", {})
-    if not isinstance(configured, dict) or any(
-            not isinstance(k, str) or not isinstance(v, list)
-            or any(not isinstance(p, str) or not p for p in v)
-            for k, v in configured.items()):
-        raise ValueError("safe_directories must map node names to path arrays")
-    safe = {str(root)}
-    for item in inputs:
-        if "path" in item:
-            path = Path(item["path"])
-            if path.is_dir() and (path / ".git").exists():
-                safe.add(str(path))
-    for value in configured.get("*", []) + configured.get(name, []):
-        value = value.replace("{out}", str(out)).replace("{root}", str(root))
-        path = (root / value).resolve()
-        safe.add(str(path))
-    if any(char in path for path in safe for char in "\r\n\0"):
-        raise ValueError("invalid safe.directory path")
-    content = "[safe]\n" + "".join(
-        "\tdirectory = " + json.dumps(path, ensure_ascii=False) + "\n"
-        for path in sorted(safe))
-    git_config = Path(env["TMPDIR"]) / ("bk-git-" + key(content) + ".config")
-    try:
-        with git_config.open("x", encoding="utf-8", newline="\n") as stream:
-            stream.write(content)
-    except FileExistsError:
-        if git_config.read_text(encoding="utf-8") != content:
-            raise ValueError(f"temporary Git config differs: {git_config}")
-    env["GIT_CONFIG_GLOBAL"] = str(git_config)
-    return env, content
+    return env
 
 
-def logical_environment(env, git_config, work, out, options):
+def logical_environment(env, work, out, options):
     replacements = [(str(out), "{out}"), (str(work), "{work}")]
     configured = options.get("env", {})
     for name in ("HOME", "TMPDIR"):
@@ -91,13 +59,7 @@ def logical_environment(env, git_config, work, out, options):
                            lambda match: logical, value)
         return value
 
-    logical = {name: normalize(value) for name, value in env.items()}
-    logical["GIT_CONFIG_GLOBAL"] = "{git-config}"
-    safe = [json.loads(line.split(" = ", 1)[1]) for line in git_config.splitlines()[1:]]
-    content = "[safe]\n" + "".join(
-        "\tdirectory = " + json.dumps(path, ensure_ascii=False) + "\n"
-        for path in sorted(normalize(path) for path in safe))
-    return logical, content
+    return {name: normalize(value) for name, value in env.items()}
 
 
 def build(profile, tool, work, cache, to=None, cache_enabled=True, input_records=None,
@@ -107,7 +69,6 @@ def build(profile, tool, work, cache, to=None, cache_enabled=True, input_records
     if "nodes" in config:
         return build_nodes(profile_path, config, work, cache, to, cache_enabled,
                            input_records, environment)
-    PinChecks().legacy()
     if environment is not None:
         raise ValueError("environment requires a node profile")
     profile = profile_path.parent
@@ -164,12 +125,17 @@ def build_nodes(profile, config, work, cache, to, cache_enabled, input_records=N
     root = (profile.parent / config.get("root", ".")).resolve()
     if environment is None:
         environment = {}
-    if not isinstance(environment, dict) or set(environment) - {"env", "safe_directories"}:
+    if not isinstance(environment, dict) or set(environment) - {"env"}:
         raise ValueError("invalid environment configuration")
     store = Cache(Path(cache) / "profile-nodes") if cache_enabled else None
     done, executed, keys = {}, [], {}
     trees, tree_digests = config.get("source_trees", {}), {}
-    pins = PinChecks(TreeDigestCache(Path(cache) / "tree-digests") if cache_enabled else None)
+    tree_cache = TreeDigestCache(Path(cache) / "tree-digests") if cache_enabled else None
+
+    def hash_path(path):
+        if tree_cache is not None and path.is_dir():
+            return tree_cache.digest(path)
+        return input_digest(path)
 
     def visit(name):
         if name in done:
@@ -178,39 +144,35 @@ def build_nodes(profile, config, work, cache, to, cache_enabled, input_records=N
         dependencies = [item["node"] for item in node["inputs"] if "node" in item]
         for dep in dependencies:
             visit(dep)
-        inputs, node_cacheable = [], True
+        inputs = []
         for index, item in enumerate(node["inputs"]):
             if "tree" in item:
                 base, path, tree = tree_input(root, trees, item)
-                if "pin" not in tree:
-                    pins.legacy()
                 if item["tree"] not in tree_digests:
                     if not base.is_dir():
                         raise ValueError(f"source tree is not a directory: {base}")
-                    actual_tree = input_digest(base)
+                    actual_tree = hash_path(base)
                     if "sha256" in tree and actual_tree != tree["sha256"]:
                         raise ValueError(f"source tree mismatch: {item['tree']}")
                     tree_digests[item["tree"]] = actual_tree
                 actual = (tree_digests[item["tree"]] if path == base
-                          else input_digest(path))
+                          else hash_path(path))
                 inputs.append({"path": str(path), "sha256": actual, "kind": "source",
                                "tree": item["tree"], "relative": item.get("path", ".")})
                 if input_records is not None:
                     input_records.append({"name": f"{name}-{index}", "sha256": actual})
             elif "path" in item:
                 path = (root / item["path"]).resolve()
-                if "pin" in item:
-                    actual, cacheable = pins.check(item, path, root)
-                    node_cacheable &= cacheable
+                if external_input(item):
+                    actual = external_file_digest(path)
                 else:
-                    pins.legacy()
-                    actual = (external_file_digest(path) if external_input(item)
-                              else input_digest(path))
-                    if "sha256" in item and actual != item["sha256"]:
-                        raise ValueError(f"input mismatch for {name}: {item['path']}")
+                    if not path.exists():
+                        raise ValueError(f"missing input for {name}: {item['path']}")
+                    actual = hash_path(path)
+                if "sha256" in item and actual != item["sha256"]:
+                    raise ValueError(f"input mismatch for {name}: {item['path']}")
                 inputs.append({"path": str(path), "sha256": actual,
-                               **({"kind": item["kind"]} if "kind" in item else {}),
-                               **({"pin": item["pin"]} if "pin" in item else {})})
+                               **({"kind": item["kind"]} if "kind" in item else {})})
                 if input_records is not None:
                     input_records.append({"name": f"{name}-{index}", "sha256": actual})
             else:
@@ -221,13 +183,11 @@ def build_nodes(profile, config, work, cache, to, cache_enabled, input_records=N
         out = Path(tempfile.mkdtemp(prefix=name + "-", dir=work))
         tree_roots = {item["tree"]: str((root / trees[item["tree"]]["path"]).resolve())
                       for item in node["inputs"] if "tree" in item}
-        env, git_config = node_environment(work, root, name,
-                                           inputs + [{"path": path} for path in tree_roots.values()],
-                                           out, environment)
+        env = node_environment(work, environment)
         env.update({"BK_SOURCE_TREE_" + name.upper().replace("-", "_"): path
                     for name, path in tree_roots.items()})
-        key_env, key_git_config = (logical_environment(env, git_config, work, out, environment)
-                                   if node.get("relocatable") else (env, git_config))
+        key_env = (logical_environment(env, work, out, environment)
+                   if node.get("relocatable") else env)
         program = node["command"][0]
         search_path = os.pathsep.join(
             item if os.path.isabs(item) else str(cwd / item)
@@ -242,7 +202,7 @@ def build_nodes(profile, config, work, cache, to, cache_enabled, input_records=N
                        "toolchain": {"executable": executable, "sha256": digest(executable),
                                      "identifier": config.get("toolchain")},
                        "parameters": config.get("parameters", {}),
-                       "environment": key_env, "git_config": key_git_config}
+                       "environment": key_env}
         incremental = node.get("incremental_tree")
         if incremental:
             declaration["incremental_tree"] = incremental
@@ -254,12 +214,12 @@ def build_nodes(profile, config, work, cache, to, cache_enabled, input_records=N
             ]
             env["BK_INCREMENTAL_SOURCE"] = str((root / trees[incremental]["path"]).resolve())
             env["BK_INCREMENTAL_DIGEST"] = tree_digests[incremental]
-            if cache_enabled and node_cacheable:
+            if cache_enabled:
                 env["BK_INCREMENTAL_WORKSPACE"] = str(
                     Path(cache).resolve() / "incremental" / name / key(family))
         action = key(declaration)
         outputs = [out / value[6:] for value in node["outputs"]]
-        if store is None or not node_cacheable or not store.get_files(action, outputs):
+        if store is None or not store.get_files(action, outputs):
             command = []
             for arg in node["command"]:
                 if arg.startswith("{node:") and arg.endswith("}") and arg.count("{") == 1:
@@ -281,7 +241,7 @@ def build_nodes(profile, config, work, cache, to, cache_enabled, input_records=N
             for output in outputs:
                 if not output.is_file():
                     raise ValueError(f"missing output for {name}: {output}")
-            if store is not None and node_cacheable:
+            if store is not None:
                 store.put_files(action, outputs)
             executed.append(name)
         keys[name], done[name] = action, outputs

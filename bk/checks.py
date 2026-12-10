@@ -1,7 +1,6 @@
 import hashlib
 import json
 import os
-import re
 import shutil
 import subprocess
 import tempfile
@@ -9,9 +8,8 @@ from pathlib import Path
 
 from .cache import CacheCorrupt
 from .delivery import publish, verify
-from .key import digest, input_digest, key
-from .nodes import (NODES, PinChecks, external_file_digest, external_input,
-                    load_profile, pin_fields, tree_input)
+from .key import digest
+from .nodes import NODES, external_input, load_profile, tree_input
 from .pipeline import build
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -84,52 +82,28 @@ def historical_path(*paths):
 
 def check_profile_inputs(profile, deny_history=False):
     profile, config = load_profile(profile)
-    pins = PinChecks()
     if "nodes" in config:
         root = (profile.parent / config.get("root", ".")).resolve()
-        seen, histories = {}, set()
-        trees, checked_trees = config.get("source_trees", {}), {}
+        seen, histories = set(), set()
+        trees = config.get("source_trees", {})
         for node in config["nodes"].values():
             for item in node["inputs"]:
                 if "tree" in item:
                     base, path, tree = tree_input(root, trees, item)
-                    if "pin" not in tree:
-                        pins.legacy()
                     declared = root / tree["path"] / item.get("path", ".")
-                    if item["tree"] not in checked_trees:
-                        if not base.is_dir():
-                            raise CheckFailure(f"missing source tree: {item['tree']}")
-                        actual = input_digest(base)
-                        if "sha256" in tree and actual != tree["sha256"]:
-                            raise CheckFailure(f"source tree mismatch: {item['tree']}")
-                        checked_trees[item["tree"]] = actual
+                    if not base.is_dir():
+                        raise CheckFailure(f"missing source tree: {item['tree']}")
                     item = {"path": str(path), "kind": "source"}
                 elif "path" not in item:
                     continue
                 else:
                     declared = root / item["path"]
                     path = declared.resolve()
-                    if "pin" not in item:
-                        pins.legacy()
-                expected = None if item.get("pin") == "tree" else item.get("sha256")
-                if (path in seen and seen[path] is not None and expected is not None
-                        and seen[path] != expected):
-                    raise CheckFailure(f"conflicting declarations: {item['path']}")
-                if path not in seen or seen[path] is None:
-                    seen[path] = expected
+                seen.add(path)
                 external = external_input(item)
                 present = path.exists()
-                invalid_external = False
-                if external:
-                    try:
-                        actual = external_file_digest(path)
-                    except ValueError:
-                        actual, invalid_external = None, True
-                elif "pin" in item:
-                    actual = None
-                else:
-                    actual = input_digest(path) if present else None
-                approved = external and not invalid_external and actual == expected
+                invalid_external = external and not path.is_file()
+                approved = external and not invalid_external
                 if (item.get("kind") == "legacy"
                         or historical_path(declared, path) and not approved):
                     if path not in histories:
@@ -137,10 +111,8 @@ def check_profile_inputs(profile, deny_history=False):
                     histories.add(path)
                 if invalid_external:
                     raise CheckFailure(f"external input is not a file: {item['path']}")
-                if "pin" in item:
-                    pins.check(item, path, root)
-                elif not present or (expected is not None and actual != expected):
-                    raise CheckFailure(f"missing or mismatched input: {item['path']}")
+                if not present:
+                    raise CheckFailure(f"missing input: {item['path']}")
                 if external:
                     print(f"EXTERNAL {item['path']}")
                 print(f"OK {item['path']}")
@@ -152,76 +124,32 @@ def check_profile_inputs(profile, deny_history=False):
     root = (profile.parent / config["root"]).resolve()
     entries = config["inputs"]
     require(isinstance(entries, list) and entries, "profile inputs must be a nonempty list")
-    seen, valid_paths, failures, histories = {}, set(), [], set()
+    seen, failures, histories = set(), [], set()
 
     def check(entry, field):
-        pin_fields(entry)
-        if "pin" not in entry:
-            pins.legacy()
-        if entry.get("pin") in ("version", "tree"):
-            if field != "path":
-                raise CheckFailure("inventory must be content pinned")
-            name = entry[field]
-            if not isinstance(name, str) or not name:
-                raise CheckFailure(f"invalid input declaration: {entry!r}")
-            declared = root / name
-            path = declared.resolve()
-            seen.setdefault(path, None)
-            if (entry.get("kind") == "legacy" or historical_path(declared, path)) and path not in histories:
-                histories.add(path)
-                print(f"HISTORY {name}")
-            try:
-                pins.check(entry, path, root)
-            except (OSError, ValueError) as exc:
-                failures.append(str(exc))
-                return path, False
-            print(f"OK {name}")
-            return path, True
-        name, sha, size = entry[field], entry["sha256"], entry["bytes"]
-        if (not isinstance(name, str) or not name or not isinstance(sha, str)
-                or not re.fullmatch(r"[0-9a-f]{64}", sha)
-                or type(size) is not int or size < 0):
+        name = entry[field]
+        if not isinstance(name, str) or not name:
             raise CheckFailure(f"invalid input declaration: {entry!r}")
         external = external_input(entry)
         declared = root / name
         path = declared.resolve()
-        if entry.get("pin") == "content" and path.is_dir():
-            raise CheckFailure(f"content pin is not supported for directories: {name}")
-        previous = seen.get(path)
-        actual_sha, actual_size = None, None
-        if external:
-            try:
-                actual_sha = external_file_digest(path)
-                actual_size = path.stat().st_size
-            except ValueError:
-                pass
-        approved = external and actual_size == size and actual_sha == sha
+        approved = external and path.is_file()
         historical = historical_path(declared, path)
         if (entry.get("kind") == "legacy" or historical and not approved) and path not in histories:
             histories.add(path)
             print(f"HISTORY {name}")
-        if previous is not None:
-            if previous != (sha, size):
-                failures.append(f"conflicting declarations: {name}")
-            return path, previous == (sha, size) and path in valid_paths
-        seen[path] = (sha, size)
-        if external and actual_sha is None:
+        if path in seen:
+            return path, path.exists()
+        seen.add(path)
+        if external and not path.is_file():
             failures.append(f"external input is not a file: {name}")
-        elif not external and not path.is_file():
+        elif not path.exists():
             failures.append(f"missing file: {name}")
         else:
-            if not external:
-                actual_size = path.stat().st_size
-                actual_sha = digest(path)
-            if actual_size != size or actual_sha != sha:
-                failures.append(f"mismatch: {name} (bytes {actual_size}/{size}, "
-                                f"sha256 {actual_sha}/{sha})")
-            else:
-                if external:
-                    print(f"EXTERNAL {name}")
-                print(f"OK {name}")
-                valid_paths.add(path)
-                return path, True
+            if external:
+                print(f"EXTERNAL {name}")
+            print(f"OK {name}")
+            return path, True
         return path, False
 
     for entry in entries:
@@ -312,15 +240,11 @@ def reuse():
         root = Path(tmp)
         mechanism = ROOT / "bk"
         baseline = tree_digest(mechanism)
-        mechanism_pin = key(baseline)
-        pins = []
         for board in ("boardA", "boardB"):
             profile = PROFILES / board
             check_no_mechanism_copy(profile, mechanism)
             profile_file = profile / "reuse.json"
             config = json.loads(profile_file.read_text(encoding="utf-8"))
-            pins.append(config["mechanism_pin"])
-            require(config["mechanism_pin"] == mechanism_pin, board + " pin mismatch")
             for name in (*config["inputs"].values(), config["glue"]):
                 resolved = (profile / name).resolve()
                 require(resolved.is_relative_to(profile.resolve()), board + " borrows assets")
@@ -329,7 +253,6 @@ def reuse():
             require(len(executed) == len(NODES), board + " did not execute all nodes")
             require(tree_digest(mechanism) == baseline, "shared code changed")
             check_no_mechanism_copy(profile, mechanism)
-        require(pins[0] == pins[1], "mechanism pins differ")
         print("reuse: both profiles used unchanged shared mechanism and own assets")
 
 

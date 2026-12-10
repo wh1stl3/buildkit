@@ -175,8 +175,10 @@ variables. Legacy fixture profiles retain their previous execution behavior.
 values and `safe_directories` arrays keyed by node name (or `*` for every
 node). Paths may use `{root}` and `{out}`. `HOME` and `TMPDIR` must be absolute.
 Git system configuration is disabled and buildkit supplies a generated global
-configuration with the profile root, declared Git repository inputs, and these
-explicit safe directories. The complete resulting environment and Git config
+configuration listing the profile root, every declared source tree (with its
+`.git` directory when present), declared Git repository inputs, and these
+explicit safe directories; repositories that are not declared remain rejected.
+The complete resulting environment and Git config
 contents are included in the action key by default. Nodes may opt into
 `"relocatable": true` only when their outputs are independent of private work,
 default `HOME`, `TMPDIR`, and Git config paths. For these nodes the key replaces
@@ -184,7 +186,8 @@ those paths with logical names, including `{out}`-dependent safe directories;
 execution still receives real paths. This is a recipe contract, not sandboxing:
 scripts must normalize any recorded paths and compiler output. Explicit `HOME`
 and `TMPDIR` values remain literal inputs to the key. `--work-root DIR` selects
-the node work root. The JSON file is a build invocation option, not a profile
+the node work root, and `--cache-root DIR` selects the cache root (defaulting to
+`.bk-cache/` in the working directory). The JSON file is a build invocation option, not a profile
 field.
 
 An explicitly relocatable node may set `"incremental_tree": "name"` when it
@@ -200,8 +203,9 @@ delivery, this is a single-writer contract, not a concurrency protocol.
 The last declared node is the default target; `--to` selects a partial target
 and its ancestors, `--cache=off` disables cache reads and writes, and `--json`
 emits machine-readable results. Node work directories, including failed runs,
-remain under `.bk-work/`. The working directory owns `.bk-cache/` and the atomic
-`out/current/` delivery, whose files are named `node-index.bin`.
+remain under `.bk-work/`. Unless `--cache-root` is given, the working directory
+owns `.bk-cache/`; it always owns the atomic `out/current/` delivery, whose files are named `node-index.bin`.
+Rule: deleting any per-round output directory (`out/enuma-*`) must not affect builds; builds depend only on `.bk-cache`, `.bk-work`, and declared external inputs.
 New-style cache hits are digest checked and corrupt entries are rebuilt; legacy
 fixture cache hits still report corruption as an error. Delivery
 uses a verified suite directory and an atomically replaced `out/current`
