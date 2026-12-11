@@ -21,6 +21,9 @@ def node_environment(work, options):
         "SOURCE_DATE_EPOCH": "0",
         "LC_ALL": "C",
         "PYTHONHASHSEED": "0",
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "safe.directory",
+        "GIT_CONFIG_VALUE_0": "*",
     }
     values = options.get("env", {})
     if not isinstance(values, dict):
