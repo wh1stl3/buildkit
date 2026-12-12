@@ -29,6 +29,7 @@ def main(argv=None):
     command.add_argument("--environment", type=Path)
     command.add_argument("--work-root", type=Path)
     command.add_argument("--cache-root", type=Path)
+    command.add_argument("--why-rebuild", action="store_true")
     args = parser.parse_args(argv)
     if args.command == "build":
         try:
@@ -48,7 +49,7 @@ def main(argv=None):
                 outputs, executed, _ = build(
                     profile, TOOL, Path(tmp), cache_root,
                     to=target, cache_enabled=args.cache == "on", input_records=inputs,
-                    environment=environment)
+                    environment=environment, explain=args.why_rebuild)
                 partial = target != next(reversed(nodes))
                 files = {f"{name}-{index}": path for name, paths in outputs.items()
                          for index, path in enumerate(paths)}

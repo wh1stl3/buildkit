@@ -101,6 +101,18 @@ def load_profile(path):
             raise ValueError(f"invalid cwd for {name}")
         if type(node.get("relocatable", False)) is not bool:
             raise ValueError(f"invalid relocatable setting for {name}")
+        if type(node.get("object_cache", False)) is not bool:
+            raise ValueError(f"invalid object_cache setting for {name}")
+        if node.get("object_cache") and not node.get("relocatable"):
+            raise ValueError(f"object_cache requires relocatable for {name}")
+        expected_outputs = node.get("expected_outputs")
+        if expected_outputs is not None:
+            if (not isinstance(expected_outputs, dict)
+                    or any(not isinstance(k, str) or k not in outputs
+                           or not isinstance(v, str)
+                           or not re.fullmatch(r"[0-9a-f]{64}", v)
+                           for k, v in expected_outputs.items())):
+                raise ValueError(f"invalid expected_outputs for {name}")
         incremental = node.get("incremental_tree")
         if incremental is not None and (
                 not isinstance(incremental, str) or incremental not in trees

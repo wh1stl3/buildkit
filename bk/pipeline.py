@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import shutil
@@ -7,7 +8,7 @@ import tempfile
 from pathlib import Path
 
 from .cache import Cache
-from .key import TreeDigestCache, digest, input_digest, key
+from .key import TreeDigestCache, digest, encode, input_digest, key
 from .nodes import NODES, external_file_digest, external_input, load_profile, tree_input
 
 
@@ -30,7 +31,9 @@ def node_environment(work, options):
         raise ValueError("environment env must be an object")
     for variable, value in values.items():
         if (not isinstance(variable, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", variable)
-                or variable.startswith(("BK_INCREMENTAL_", "BK_SOURCE_TREE_"))
+                or variable.startswith(("BK_INCREMENTAL_", "BK_SOURCE_TREE_",
+                                        "BK_OBJECT_CACHE_", "CCACHE_"))
+                or variable == "BK_EXPECTED_OUTPUTS"
                 or not isinstance(value, str)
                 or "\0" in value):
             raise ValueError(f"invalid environment entry: {variable!r}")
@@ -66,12 +69,12 @@ def logical_environment(env, work, out, options):
 
 
 def build(profile, tool, work, cache, to=None, cache_enabled=True, input_records=None,
-          environment=None):
+          environment=None, explain=False):
     profile, tool, work = Path(profile), Path(tool), Path(work)
     profile_path, config = load_profile(profile)
     if "nodes" in config:
         return build_nodes(profile_path, config, work, cache, to, cache_enabled,
-                           input_records, environment)
+                           input_records, environment, explain=explain)
     if environment is not None:
         raise ValueError("environment requires a node profile")
     profile = profile_path.parent
@@ -117,8 +120,63 @@ def build(profile, tool, work, cache, to=None, cache_enabled=True, input_records
     return done, executed, keys
 
 
+def explain_miss(previous, current):
+    reasons = []
+    for field in ("command", "cwd", "outputs", "toolchain", "parameters",
+                  "environment", "expected_outputs", "incremental_tree",
+                  "object_cache"):
+        old_val, new_val = previous.get(field), current.get(field)
+        if old_val == new_val:
+            continue
+        if isinstance(old_val, dict) and isinstance(new_val, dict) and field in (
+                "environment", "parameters", "expected_outputs"):
+            keys = sorted(set(old_val) | set(new_val))
+            changed = [k for k in keys if old_val.get(k) != new_val.get(k)]
+            reasons.append(f"{field} changed: {', '.join(changed)}")
+        else:
+            reasons.append(f"{field} changed")
+
+    def input_id(item):
+        if "node" in item:
+            return ("node", item["node"])
+        if "tree" in item:
+            return ("tree", item["tree"], item.get("relative", "."))
+        return ("path", item["path"])
+
+    def input_label(item):
+        if "node" in item:
+            return item["node"]
+        if "tree" in item:
+            rel = item.get("relative", ".")
+            return item["tree"] if rel == "." else f"{item['tree']}:{rel}"
+        return item["path"]
+
+    prev_inputs = {input_id(item): item for item in previous.get("inputs", [])}
+    curr_inputs = {input_id(item): item for item in current.get("inputs", [])}
+    for key_id, item in curr_inputs.items():
+        if key_id not in prev_inputs:
+            reasons.append(f"input added: {input_label(item)}")
+            continue
+        old_item = prev_inputs[key_id]
+        if "node" in item:
+            if old_item.get("outputs") != item.get("outputs"):
+                reasons.append(f"upstream output changed: {item['node']}")
+            elif old_item.get("key") != item.get("key"):
+                reasons.append(f"upstream key changed: {item['node']}")
+        elif old_item.get("sha256") != item.get("sha256"):
+            reasons.append(
+                f"input changed: {input_label(item)} "
+                f"({old_item['sha256'][:12]} -> {item['sha256'][:12]})")
+        elif old_item != item:
+            reasons.append(f"input metadata changed: {input_label(item)}")
+    for key_id, item in prev_inputs.items():
+        if key_id not in curr_inputs:
+            reasons.append(f"input removed: {input_label(item)}")
+    return reasons or ["cache entry missing or corrupt"]
+
+
 def build_nodes(profile, config, work, cache, to, cache_enabled, input_records=None,
-                environment=None):
+                environment=None, explain=False):
     nodes = config["nodes"]
     to = to or next(reversed(nodes))
     if to not in nodes:
@@ -206,6 +264,31 @@ def build_nodes(profile, config, work, cache, to, cache_enabled, input_records=N
                                      "identifier": config.get("toolchain")},
                        "parameters": config.get("parameters", {}),
                        "environment": key_env}
+        expected_outputs = node.get("expected_outputs")
+        if expected_outputs is not None:
+            declaration["expected_outputs"] = expected_outputs
+            env["BK_EXPECTED_OUTPUTS"] = encode(expected_outputs).decode("utf-8")
+        if node.get("object_cache"):
+            declaration["object_cache"] = True
+            if cache_enabled:
+                object_cache_dir = Path(cache).resolve() / "object-cache"
+                object_cache_dir.mkdir(parents=True, exist_ok=True)
+                env["CCACHE_DIR"] = str(object_cache_dir)
+                env["CCACHE_NOHASHDIR"] = "1"
+                env["CCACHE_COMPILERCHECK"] = "content"
+                env["CCACHE_SLOPPINESS"] = "locale,time_macros"
+                ccache = shutil.which("ccache", path=search_path) or shutil.which("ccache")
+                if ccache:
+                    ccache_path = str(Path(ccache).resolve())
+                    env["BK_OBJECT_CACHE_WRAPPER"] = ccache_path
+                    if os.name == "posix":
+                        shim_dir = work / ".bk-ccache" / name
+                        shim_dir.mkdir(parents=True, exist_ok=True)
+                        for compiler in ("cc", "c++", "clang", "clang++", "gcc", "g++"):
+                            shim = shim_dir / compiler
+                            if not shim.exists():
+                                shim.symlink_to(ccache_path)
+                        env["PATH"] = f"{shim_dir}{os.pathsep}{env['PATH']}"
         incremental = node.get("incremental_tree")
         if incremental:
             declaration["incremental_tree"] = incremental
@@ -222,7 +305,19 @@ def build_nodes(profile, config, work, cache, to, cache_enabled, input_records=N
                     Path(cache).resolve() / "incremental" / name / key(family))
         action = key(declaration)
         outputs = [out / value[6:] for value in node["outputs"]]
+        snapshot_dir = Path(cache) / "last-declaration"
+        snapshot_path = snapshot_dir / f"{name}.json"
         if store is None or not store.get_files(action, outputs):
+            if explain:
+                if store is None:
+                    reasons = ["cache disabled"]
+                else:
+                    try:
+                        previous = json.loads(snapshot_path.read_text(encoding="utf-8"))
+                        reasons = explain_miss(previous, declaration)
+                    except (OSError, ValueError, TypeError):
+                        reasons = ["cold cache (no previous build)"]
+                print(f"rebuild {name}: {'; '.join(reasons)}", file=sys.stderr)
             command = []
             for arg in node["command"]:
                 if arg.startswith("{node:") and arg.endswith("}") and arg.count("{") == 1:
@@ -244,8 +339,22 @@ def build_nodes(profile, config, work, cache, to, cache_enabled, input_records=N
             for output in outputs:
                 if not output.is_file():
                     raise ValueError(f"missing output for {name}: {output}")
+            if expected_outputs:
+                by_template = dict(zip(node["outputs"], outputs))
+                for template, expected_sha in expected_outputs.items():
+                    actual_sha = digest(by_template[template])
+                    if actual_sha != expected_sha:
+                        raise RuntimeError(
+                            f"node {name} output mismatch for {template}: "
+                            f"expected {expected_sha}, got {actual_sha}; "
+                            f"outputs retained at {out}")
             if store is not None:
                 store.put_files(action, outputs)
+                snapshot_dir.mkdir(parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile(dir=snapshot_dir, delete=False) as stream:
+                    stream.write(encode(declaration))
+                    temporary = stream.name
+                os.replace(temporary, snapshot_path)
             executed.append(name)
         keys[name], done[name] = action, outputs
 

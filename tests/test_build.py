@@ -564,3 +564,160 @@ class BuildTests(unittest.TestCase):
             invalid = subprocess.run(command + ["--to=unknown"], cwd=root, env=env,
                                      capture_output=True)
             self.assertEqual(invalid.returncode, 2)
+
+    def test_expected_outputs_isolate_node_pins_and_reject_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shared = root / "shared.py"
+            shared.write_text(
+                "import hashlib, json, os, pathlib, sys\n"
+                "path = pathlib.Path(sys.argv[1])\n"
+                "path.write_text(sys.argv[2])\n"
+                "pins = json.loads(os.environ['BK_EXPECTED_OUTPUTS'])\n"
+                "assert hashlib.sha256(path.read_bytes()).hexdigest() == pins['{out}/result']\n",
+                encoding="utf-8",
+            )
+            a_sha = hashlib.sha256(b"alpha").hexdigest()
+            b_sha = hashlib.sha256(b"beta").hexdigest()
+            nodes = {
+                "a": {"command": [sys.executable, "-B", str(shared), "{out}/result", "alpha"],
+                      "inputs": [{"path": str(shared), "kind": "source"}],
+                      "outputs": ["{out}/result"],
+                      "expected_outputs": {"{out}/result": a_sha}},
+                "b": {"command": [sys.executable, "-B", str(shared), "{out}/result", "beta"],
+                      "inputs": [{"path": str(shared), "kind": "source"}],
+                      "outputs": ["{out}/result"],
+                      "expected_outputs": {"{out}/result": b_sha}},
+                "final": {"command": [sys.executable, "-c",
+                                      "import pathlib,sys;pathlib.Path(sys.argv[1]).write_text(pathlib.Path(sys.argv[2]).read_text()+pathlib.Path(sys.argv[3]).read_text())",
+                                      "{out}/result", "{node:a}", "{node:b}"],
+                          "inputs": [{"node": "a", "kind": "generated"},
+                                     {"node": "b", "kind": "generated"}],
+                          "outputs": ["{out}/result"]},
+            }
+            profile = root / "profile.json"
+            profile.write_text(json.dumps({"nodes": nodes}), encoding="utf-8")
+            env = {**os.environ, "PYTHONPATH": str(ROOT)}
+            cmd = [sys.executable, "-B", "-m", "bk", "build",
+                   "--profile", str(profile), "--json"]
+
+            first = subprocess.run(cmd, cwd=root, env=env, text=True, capture_output=True)
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertEqual(json.loads(first.stdout)["executed"], ["a", "b", "final"])
+
+            nodes["a"]["command"][-1] = "alpha-v2"
+            nodes["a"]["expected_outputs"]["{out}/result"] = hashlib.sha256(b"alpha-v2").hexdigest()
+            profile.write_text(json.dumps({"nodes": nodes}), encoding="utf-8")
+            second = subprocess.run(cmd, cwd=root, env=env, text=True, capture_output=True)
+            self.assertEqual(second.returncode, 0, second.stderr)
+            payload = json.loads(second.stdout)
+            self.assertEqual(payload["executed"], ["a", "final"])
+            self.assertEqual(payload["reused"], ["b"])
+
+            nodes["a"]["expected_outputs"]["{out}/result"] = "0" * 64
+            nodes["a"]["command"] = [sys.executable, "-c",
+                                     "import pathlib,sys;pathlib.Path(sys.argv[1]).write_text('bad')",
+                                     "{out}/result"]
+            profile.write_text(json.dumps({"nodes": nodes}), encoding="utf-8")
+            failed = subprocess.run(cmd, cwd=root, env=env, text=True, capture_output=True)
+            self.assertEqual(failed.returncode, 1)
+            self.assertIn("output mismatch for {out}/result", failed.stderr)
+
+            nodes["a"]["expected_outputs"] = {"{out}/unknown": a_sha}
+            profile.write_text(json.dumps({"nodes": nodes}), encoding="utf-8")
+            invalid = subprocess.run(cmd, cwd=root, env=env, text=True, capture_output=True)
+            self.assertEqual(invalid.returncode, 1)
+            self.assertIn("invalid expected_outputs for a", invalid.stderr)
+
+    def test_why_rebuild_explains_cache_misses(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src.txt"
+            src.write_text("v1", encoding="utf-8")
+            nodes = {
+                "up": {"command": [sys.executable, "-c",
+                                   "import pathlib,sys;pathlib.Path(sys.argv[1]).write_text(pathlib.Path(sys.argv[2]).read_text())",
+                                   "{out}/up.txt", str(src)],
+                       "inputs": [{"path": str(src), "kind": "source"}],
+                       "outputs": ["{out}/up.txt"]},
+                "down": {"command": [sys.executable, "-c",
+                                     "import os,pathlib,sys;pathlib.Path(sys.argv[1]).write_text(pathlib.Path(sys.argv[2]).read_text()+os.environ['TZ'])",
+                                     "{out}/down.txt", "{node:up}"],
+                         "inputs": [{"node": "up", "kind": "generated"}],
+                         "outputs": ["{out}/down.txt"]},
+            }
+            profile = root / "profile.json"
+            profile.write_text(json.dumps({"nodes": nodes}), encoding="utf-8")
+            env = {**os.environ, "PYTHONPATH": str(ROOT)}
+            cmd = [sys.executable, "-B", "-m", "bk", "build",
+                   "--profile", str(profile), "--why-rebuild", "--json"]
+
+            cold = subprocess.run(cmd, cwd=root, env=env, text=True, capture_output=True)
+            self.assertEqual(cold.returncode, 0, cold.stderr)
+            self.assertIn("rebuild up: cold cache", cold.stderr)
+            self.assertIn("rebuild down: cold cache", cold.stderr)
+            self.assertEqual(json.loads(cold.stdout)["executed"], ["up", "down"])
+
+            src.write_text("v2", encoding="utf-8")
+            changed = subprocess.run(cmd, cwd=root, env=env, text=True, capture_output=True)
+            self.assertEqual(changed.returncode, 0, changed.stderr)
+            self.assertIn(f"rebuild up: input changed: {src.resolve()}", changed.stderr)
+            self.assertIn("rebuild down: upstream output changed: up", changed.stderr)
+
+            env_file = root / "env.json"
+            env_file.write_text(json.dumps({"env": {"TZ": "GMT"}}), encoding="utf-8")
+            env_changed = subprocess.run(cmd + ["--environment", str(env_file)],
+                                         cwd=root, env=env, text=True, capture_output=True)
+            self.assertEqual(env_changed.returncode, 0, env_changed.stderr)
+            self.assertIn("environment changed: TZ", env_changed.stderr)
+
+    def test_object_cache_configures_ccache_without_polluting_node_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            ccache = bin_dir / ("ccache.bat" if os.name == "nt" else "ccache")
+            ccache.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            ccache.chmod(0o755)
+            profile = root / "profile.json"
+            script = (
+                "import json, os, pathlib, sys\n"
+                "payload = {k: os.environ.get(k) for k in ("
+                "'CCACHE_DIR', 'CCACHE_NOHASHDIR', 'CCACHE_COMPILERCHECK', "
+                "'CCACHE_SLOPPINESS', 'BK_OBJECT_CACHE_WRAPPER', 'PATH')}\n"
+                "pathlib.Path(sys.argv[1]).write_text(json.dumps(payload))\n"
+            )
+            profile.write_text(json.dumps({"nodes": {"compile": {
+                "relocatable": True,
+                "object_cache": True,
+                "command": [sys.executable, "-c", script, "{out}/env.json"],
+                "inputs": [],
+                "outputs": ["{out}/env.json"],
+            }}}), encoding="utf-8")
+            options = {"env": {"PATH": f"{bin_dir}{os.pathsep}{os.defpath}"}}
+            done_a, executed_a, keys_a = build(
+                profile, "", root / "work-a", root / "cache-a", environment=options)
+            self.assertEqual(executed_a, ["compile"])
+            env_a = json.loads(done_a["compile"][0].read_text(encoding="utf-8"))
+            self.assertEqual(env_a["CCACHE_DIR"], str((root / "cache-a/object-cache").resolve()))
+            self.assertEqual(env_a["CCACHE_NOHASHDIR"], "1")
+            self.assertEqual(env_a["CCACHE_COMPILERCHECK"], "content")
+            self.assertEqual(env_a["CCACHE_SLOPPINESS"], "locale,time_macros")
+            self.assertEqual(env_a["BK_OBJECT_CACHE_WRAPPER"], str(ccache.resolve()))
+            if os.name == "posix":
+                self.assertTrue(env_a["PATH"].startswith(str((root / "work-a/.bk-ccache/compile").resolve())))
+
+            _, executed_b, keys_b = build(
+                profile, "", root / "work-b", root / "cache-b", environment=options)
+            self.assertEqual(executed_b, ["compile"])
+            self.assertEqual(keys_a, keys_b)
+
+            bad = root / "bad.json"
+            bad.write_text(json.dumps({"nodes": {"compile": {
+                "object_cache": True,
+                "command": [sys.executable, "-c", "pass"],
+                "inputs": [],
+                "outputs": ["{out}/out"],
+            }}}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                build(bad, "", root / "work-bad", root / "cache-bad")
