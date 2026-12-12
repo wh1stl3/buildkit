@@ -683,8 +683,9 @@ class BuildTests(unittest.TestCase):
             script = (
                 "import json, os, pathlib, sys\n"
                 "payload = {k: os.environ.get(k) for k in ("
-                "'CCACHE_DIR', 'CCACHE_NOHASHDIR', 'CCACHE_COMPILERCHECK', "
+                "'CCACHE_DIR', 'CCACHE_BASEDIR', 'CCACHE_NOHASHDIR', 'CCACHE_COMPILERCHECK', "
                 "'CCACHE_SLOPPINESS', 'BK_OBJECT_CACHE_WRAPPER', 'PATH')}\n"
+                "payload['out'] = str(pathlib.Path(sys.argv[1]).parent.resolve())\n"
                 "pathlib.Path(sys.argv[1]).write_text(json.dumps(payload))\n"
             )
             profile.write_text(json.dumps({"nodes": {"compile": {
@@ -700,10 +701,12 @@ class BuildTests(unittest.TestCase):
             self.assertEqual(executed_a, ["compile"])
             env_a = json.loads(done_a["compile"][0].read_text(encoding="utf-8"))
             self.assertEqual(env_a["CCACHE_DIR"], str((root / "cache-a/object-cache").resolve()))
+            self.assertEqual(env_a["CCACHE_BASEDIR"], str((root / "cache-a").resolve()))
             self.assertEqual(env_a["CCACHE_NOHASHDIR"], "1")
             self.assertEqual(env_a["CCACHE_COMPILERCHECK"], "content")
             self.assertEqual(env_a["CCACHE_SLOPPINESS"], "locale,time_macros")
             self.assertEqual(env_a["BK_OBJECT_CACHE_WRAPPER"], str(ccache.resolve()))
+            self.assertEqual(env_a["out"], str((root / "cache-a/object-work/compile").resolve()))
             if os.name == "posix":
                 self.assertTrue(env_a["PATH"].startswith(str((root / "work-a/.bk-ccache/compile").resolve())))
 
@@ -721,3 +724,93 @@ class BuildTests(unittest.TestCase):
             }}}), encoding="utf-8")
             with self.assertRaises(ValueError):
                 build(bad, "", root / "work-bad", root / "cache-bad")
+
+    def test_relocatable_object_cache_reuses_fixed_work_dir_with_prefix_map(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            ccache = bin_dir / ("ccache.py" if os.name == "nt" else "ccache")
+            ccache.write_text(
+                f"#!{sys.executable}\n"
+                "import hashlib, json, os, pathlib, sys\n"
+                "cache = pathlib.Path(os.environ['CCACHE_DIR'])\n"
+                "stats_path = cache / 'stats.json'\n"
+                "stats = json.loads(stats_path.read_text()) if stats_path.exists() else {'hits': 0, 'misses': 0}\n"
+                "args = sys.argv[1:]\n"
+                "out = pathlib.Path(args[args.index('-o') + 1])\n"
+                "src = pathlib.Path(args[args.index('-c') + 1])\n"
+                "key = hashlib.sha256(json.dumps({'args': args, 'src': src.read_text()}).encode()).hexdigest()\n"
+                "entry = cache / f'{key}.o'\n"
+                "if entry.exists():\n"
+                "    stats['hits'] += 1\n"
+                "    out.write_bytes(entry.read_bytes())\n"
+                "else:\n"
+                "    stats['misses'] += 1\n"
+                "    data = f'obj:{src.name}:{key}'.encode()\n"
+                "    entry.write_bytes(data)\n"
+                "    out.write_bytes(data)\n"
+                "stats_path.write_text(json.dumps(stats))\n",
+                encoding="utf-8",
+            )
+            ccache.chmod(0o755)
+            builder = root / "compile.py"
+            builder.write_text(
+                "import os, pathlib, subprocess, sys\n"
+                "out = pathlib.Path(sys.argv[1])\n"
+                "macro_b = sys.argv[2]\n"
+                "tree = out / 'tree'\n"
+                "tree.mkdir(parents=True, exist_ok=True)\n"
+                "prefix_flag = f'-ffile-prefix-map={tree}=/__build__'\n"
+                "wrapper = os.environ.get('BK_OBJECT_CACHE_WRAPPER')\n"
+                "objs = []\n"
+                "for name, flag in (('a', '-DA=1'), ('b', macro_b)):\n"
+                "    src = tree / f'{name}.c'\n"
+                "    src.write_text(f'int {name}(void) {{ return 1; }}\\n')\n"
+                "    obj = tree / f'{name}.o'\n"
+                "    cmd = ([wrapper] if wrapper else []) + ['clang', prefix_flag, flag, '-c', str(src), '-o', str(obj)]\n"
+                "    subprocess.run(cmd, check=True)\n"
+                "    objs.append(obj.read_bytes())\n"
+                "(out / 'linked.bin').write_bytes(b'|'.join(objs))\n",
+                encoding="utf-8",
+            )
+            profile = root / "profile.json"
+            def write_profile(macro_b):
+                profile.write_text(json.dumps({"nodes": {"compile": {
+                    "relocatable": True,
+                    "object_cache": True,
+                    "command": [sys.executable, "-B", str(builder), "{out}", macro_b],
+                    "inputs": [{"path": str(builder), "kind": "source"}],
+                    "outputs": ["{out}/linked.bin"],
+                }}}), encoding="utf-8")
+
+            cache_dir = root / "cache"
+            options = {"env": {"PATH": f"{bin_dir}{os.pathsep}{os.defpath}"}}
+
+            write_profile("-DB=1")
+            done_1, exec_1, _ = build(profile, "", root / "work-1", cache_dir, environment=options)
+            self.assertEqual(exec_1, ["compile"])
+            self.assertEqual(done_1["compile"][0].parent, (cache_dir / "object-work/compile").resolve())
+            stats_1 = json.loads((cache_dir / "object-cache/stats.json").read_text())
+            self.assertEqual(stats_1, {"hits": 0, "misses": 2})
+
+            write_profile("-DB=2")
+            done_2, exec_2, _ = build(profile, "", root / "work-2", cache_dir, environment=options)
+            self.assertEqual(exec_2, ["compile"])
+            self.assertEqual(done_2["compile"][0].parent, (cache_dir / "object-work/compile").resolve())
+            stats_2 = json.loads((cache_dir / "object-cache/stats.json").read_text())
+            self.assertEqual(stats_2["hits"], 1)
+            self.assertEqual(stats_2["misses"], 3)
+
+            if os.name == "posix":
+                import fcntl
+                lock_path = cache_dir / "object-work/compile.lock"
+                with lock_path.open("a+") as handle:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    try:
+                        write_profile("-DB=3")
+                        done_3, exec_3, _ = build(profile, "", root / "work-3", cache_dir, environment=options)
+                        self.assertEqual(exec_3, ["compile"])
+                        self.assertTrue(done_3["compile"][0].parent.is_relative_to((root / "work-3").resolve()))
+                    finally:
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)

@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 import json
 import os
 import re
@@ -6,6 +7,11 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 from .cache import Cache
 from .key import TreeDigestCache, digest, encode, input_digest, key
@@ -175,6 +181,36 @@ def explain_miss(previous, current):
     return reasons or ["cache entry missing or corrupt"]
 
 
+@contextmanager
+def node_output_dir(work, cache, name, deterministic):
+    if not deterministic:
+        yield Path(tempfile.mkdtemp(prefix=name + "-", dir=work))
+        return
+    object_work = Path(cache).resolve() / "object-work"
+    object_work.mkdir(parents=True, exist_ok=True)
+    lock_file = (object_work / f"{name}.lock").open("a+", encoding="utf-8")
+    locked = False
+    try:
+        if fcntl is not None:
+            try:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+            except BlockingIOError:
+                locked = False
+        else:
+            locked = True
+        if not locked:
+            yield Path(tempfile.mkdtemp(prefix=name + "-", dir=work))
+            return
+        out = object_work / name
+        out.mkdir(parents=True, exist_ok=True)
+        yield out
+    finally:
+        if locked and fcntl is not None:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        lock_file.close()
+
+
 def build_nodes(profile, config, work, cache, to, cache_enabled, input_records=None,
                 environment=None, explain=False):
     nodes = config["nodes"]
@@ -241,122 +277,131 @@ def build_nodes(profile, config, work, cache, to, cache_enabled, input_records=N
                                "outputs": [digest(p) for p in done[item["node"]]],
                                **({"kind": item["kind"]} if "kind" in item else {})})
         cwd = (root / node.get("cwd", ".")).resolve()
-        out = Path(tempfile.mkdtemp(prefix=name + "-", dir=work))
-        tree_roots = {item["tree"]: str((root / trees[item["tree"]]["path"]).resolve())
-                      for item in node["inputs"] if "tree" in item}
-        env = node_environment(work, environment)
-        env.update({"BK_SOURCE_TREE_" + name.upper().replace("-", "_"): path
-                    for name, path in tree_roots.items()})
-        key_env = (logical_environment(env, work, out, environment)
-                   if node.get("relocatable") else env)
-        program = node["command"][0]
-        search_path = os.pathsep.join(
-            item if os.path.isabs(item) else str(cwd / item)
-            for item in env["PATH"].split(os.pathsep))
-        executable = (str(cwd / program) if os.path.dirname(program)
-                      else shutil.which(program, path=search_path))
-        if executable is None or not Path(executable).is_file():
-            raise ValueError(f"tool not found for {name}: {program}")
-        executable = str(Path(executable).resolve())
-        declaration = {"node": name, "command": node["command"], "cwd": str(cwd),
-                       "outputs": node["outputs"], "inputs": inputs,
-                       "toolchain": {"executable": executable, "sha256": digest(executable),
-                                     "identifier": config.get("toolchain")},
-                       "parameters": config.get("parameters", {}),
-                       "environment": key_env}
-        expected_outputs = node.get("expected_outputs")
-        if expected_outputs is not None:
-            declaration["expected_outputs"] = expected_outputs
-            env["BK_EXPECTED_OUTPUTS"] = encode(expected_outputs).decode("utf-8")
-        if node.get("object_cache"):
-            declaration["object_cache"] = True
-            if cache_enabled:
-                object_cache_dir = Path(cache).resolve() / "object-cache"
-                object_cache_dir.mkdir(parents=True, exist_ok=True)
-                env["CCACHE_DIR"] = str(object_cache_dir)
-                env["CCACHE_NOHASHDIR"] = "1"
-                env["CCACHE_COMPILERCHECK"] = "content"
-                env["CCACHE_SLOPPINESS"] = "locale,time_macros"
-                ccache = shutil.which("ccache", path=search_path) or shutil.which("ccache")
-                if ccache:
-                    ccache_path = str(Path(ccache).resolve())
-                    env["BK_OBJECT_CACHE_WRAPPER"] = ccache_path
-                    if os.name == "posix":
-                        shim_dir = work / ".bk-ccache" / name
-                        shim_dir.mkdir(parents=True, exist_ok=True)
-                        for compiler in ("cc", "c++", "clang", "clang++", "gcc", "g++"):
-                            shim = shim_dir / compiler
-                            if not shim.exists():
-                                shim.symlink_to(ccache_path)
-                        env["PATH"] = f"{shim_dir}{os.pathsep}{env['PATH']}"
-        incremental = node.get("incremental_tree")
-        if incremental:
-            declaration["incremental_tree"] = incremental
-            family = dict(declaration)
-            family["inputs"] = [
-                {**item, "sha256": "{incremental-tree}"}
-                if item.get("tree") == incremental and item.get("relative") == "."
-                else item for item in inputs
-            ]
-            env["BK_INCREMENTAL_SOURCE"] = str((root / trees[incremental]["path"]).resolve())
-            env["BK_INCREMENTAL_DIGEST"] = tree_digests[incremental]
-            if cache_enabled:
-                env["BK_INCREMENTAL_WORKSPACE"] = str(
-                    Path(cache).resolve() / "incremental" / name / key(family))
-        action = key(declaration)
-        outputs = [out / value[6:] for value in node["outputs"]]
-        snapshot_dir = Path(cache) / "last-declaration"
-        snapshot_path = snapshot_dir / f"{name}.json"
-        if store is None or not store.get_files(action, outputs):
-            if explain:
-                if store is None:
-                    reasons = ["cache disabled"]
-                else:
-                    try:
-                        previous = json.loads(snapshot_path.read_text(encoding="utf-8"))
-                        reasons = explain_miss(previous, declaration)
-                    except (OSError, ValueError, TypeError):
-                        reasons = ["cold cache (no previous build)"]
-                print(f"rebuild {name}: {'; '.join(reasons)}", file=sys.stderr)
-            command = []
-            for arg in node["command"]:
-                if arg.startswith("{node:") and arg.endswith("}") and arg.count("{") == 1:
-                    dep = arg[6:-1]
-                    if dep not in dependencies:
-                        raise ValueError(f"undeclared command dependency: {dep}")
-                    command.extend(str(p) for p in done[dep])
-                else:
-                    if "{node:" in arg:
-                        raise ValueError(f"node placeholder must be a whole argument: {arg}")
-                    command.append(arg.replace("{out}", str(out)))
-            command[0] = executable
-            try:
-                subprocess.run(command, cwd=cwd, env=env, check=True, capture_output=True)
-            except subprocess.CalledProcessError as exc:
-                error = exc.stderr.decode(errors="replace").strip()
-                raise RuntimeError(f"node {name} failed (exit {exc.returncode}); "
-                                   f"outputs retained at {out}: {error}") from exc
-            for output in outputs:
-                if not output.is_file():
-                    raise ValueError(f"missing output for {name}: {output}")
-            if expected_outputs:
-                by_template = dict(zip(node["outputs"], outputs))
-                for template, expected_sha in expected_outputs.items():
-                    actual_sha = digest(by_template[template])
-                    if actual_sha != expected_sha:
-                        raise RuntimeError(
-                            f"node {name} output mismatch for {template}: "
-                            f"expected {expected_sha}, got {actual_sha}; "
-                            f"outputs retained at {out}")
-            if store is not None:
-                store.put_files(action, outputs)
-                snapshot_dir.mkdir(parents=True, exist_ok=True)
-                with tempfile.NamedTemporaryFile(dir=snapshot_dir, delete=False) as stream:
-                    stream.write(encode(declaration))
-                    temporary = stream.name
-                os.replace(temporary, snapshot_path)
-            executed.append(name)
-        keys[name], done[name] = action, outputs
+        deterministic_out = bool(node.get("object_cache") and cache_enabled)
+        with node_output_dir(work, cache, name, deterministic_out) as out:
+            tree_roots = {item["tree"]: str((root / trees[item["tree"]]["path"]).resolve())
+                          for item in node["inputs"] if "tree" in item}
+            env = node_environment(work, environment)
+            env.update({"BK_SOURCE_TREE_" + name.upper().replace("-", "_"): path
+                        for name, path in tree_roots.items()})
+            key_env = (logical_environment(env, work, out, environment)
+                       if node.get("relocatable") else env)
+            program = node["command"][0]
+            search_path = os.pathsep.join(
+                item if os.path.isabs(item) else str(cwd / item)
+                for item in env["PATH"].split(os.pathsep))
+            executable = (str(cwd / program) if os.path.dirname(program)
+                          else shutil.which(program, path=search_path))
+            if executable is None or not Path(executable).is_file():
+                raise ValueError(f"tool not found for {name}: {program}")
+            executable = str(Path(executable).resolve())
+            declaration = {"node": name, "command": node["command"], "cwd": str(cwd),
+                           "outputs": node["outputs"], "inputs": inputs,
+                           "toolchain": {"executable": executable, "sha256": digest(executable),
+                                         "identifier": config.get("toolchain")},
+                           "parameters": config.get("parameters", {}),
+                           "environment": key_env}
+            expected_outputs = node.get("expected_outputs")
+            if expected_outputs is not None:
+                declaration["expected_outputs"] = expected_outputs
+                env["BK_EXPECTED_OUTPUTS"] = encode(expected_outputs).decode("utf-8")
+            if node.get("object_cache"):
+                declaration["object_cache"] = True
+                if cache_enabled:
+                    resolved_cache = Path(cache).resolve()
+                    object_cache_dir = resolved_cache / "object-cache"
+                    object_cache_dir.mkdir(parents=True, exist_ok=True)
+                    env["CCACHE_DIR"] = str(object_cache_dir)
+                    env["CCACHE_BASEDIR"] = str(resolved_cache)
+                    env["CCACHE_NOHASHDIR"] = "1"
+                    env["CCACHE_COMPILERCHECK"] = "content"
+                    env["CCACHE_SLOPPINESS"] = "locale,time_macros"
+                    ccache = shutil.which("ccache", path=search_path) or shutil.which("ccache")
+                    if ccache:
+                        ccache_path = str(Path(ccache).resolve())
+                        env["BK_OBJECT_CACHE_WRAPPER"] = ccache_path
+                        if os.name == "posix":
+                            shim_dir = work / ".bk-ccache" / name
+                            shim_dir.mkdir(parents=True, exist_ok=True)
+                            for compiler in ("cc", "c++", "clang", "clang++", "gcc", "g++"):
+                                shim = shim_dir / compiler
+                                if not shim.exists():
+                                    shim.symlink_to(ccache_path)
+                            env["PATH"] = f"{shim_dir}{os.pathsep}{env['PATH']}"
+            incremental = node.get("incremental_tree")
+            if incremental:
+                declaration["incremental_tree"] = incremental
+                family = dict(declaration)
+                family["inputs"] = [
+                    {**item, "sha256": "{incremental-tree}"}
+                    if item.get("tree") == incremental and item.get("relative") == "."
+                    else item for item in inputs
+                ]
+                env["BK_INCREMENTAL_SOURCE"] = str((root / trees[incremental]["path"]).resolve())
+                env["BK_INCREMENTAL_DIGEST"] = tree_digests[incremental]
+                if cache_enabled:
+                    env["BK_INCREMENTAL_WORKSPACE"] = str(
+                        Path(cache).resolve() / "incremental" / name / key(family))
+            action = key(declaration)
+            outputs = [out / value[6:] for value in node["outputs"]]
+            snapshot_dir = Path(cache) / "last-declaration"
+            snapshot_path = snapshot_dir / f"{name}.json"
+            if store is None or not store.get_files(action, outputs):
+                if deterministic_out and out.exists():
+                    for child in out.iterdir():
+                        if child.is_dir() and not child.is_symlink():
+                            shutil.rmtree(child)
+                        else:
+                            child.unlink()
+                if explain:
+                    if store is None:
+                        reasons = ["cache disabled"]
+                    else:
+                        try:
+                            previous = json.loads(snapshot_path.read_text(encoding="utf-8"))
+                            reasons = explain_miss(previous, declaration)
+                        except (OSError, ValueError, TypeError):
+                            reasons = ["cold cache (no previous build)"]
+                    print(f"rebuild {name}: {'; '.join(reasons)}", file=sys.stderr)
+                command = []
+                for arg in node["command"]:
+                    if arg.startswith("{node:") and arg.endswith("}") and arg.count("{") == 1:
+                        dep = arg[6:-1]
+                        if dep not in dependencies:
+                            raise ValueError(f"undeclared command dependency: {dep}")
+                        command.extend(str(p) for p in done[dep])
+                    else:
+                        if "{node:" in arg:
+                            raise ValueError(f"node placeholder must be a whole argument: {arg}")
+                        command.append(arg.replace("{out}", str(out)))
+                command[0] = executable
+                try:
+                    subprocess.run(command, cwd=cwd, env=env, check=True, capture_output=True)
+                except subprocess.CalledProcessError as exc:
+                    error = exc.stderr.decode(errors="replace").strip()
+                    raise RuntimeError(f"node {name} failed (exit {exc.returncode}); "
+                                       f"outputs retained at {out}: {error}") from exc
+                for output in outputs:
+                    if not output.is_file():
+                        raise ValueError(f"missing output for {name}: {output}")
+                if expected_outputs:
+                    by_template = dict(zip(node["outputs"], outputs))
+                    for template, expected_sha in expected_outputs.items():
+                        actual_sha = digest(by_template[template])
+                        if actual_sha != expected_sha:
+                            raise RuntimeError(
+                                f"node {name} output mismatch for {template}: "
+                                f"expected {expected_sha}, got {actual_sha}; "
+                                f"outputs retained at {out}")
+                if store is not None:
+                    store.put_files(action, outputs)
+                    snapshot_dir.mkdir(parents=True, exist_ok=True)
+                    with tempfile.NamedTemporaryFile(dir=snapshot_dir, delete=False) as stream:
+                        stream.write(encode(declaration))
+                        temporary = stream.name
+                    os.replace(temporary, snapshot_path)
+                executed.append(name)
+            keys[name], done[name] = action, outputs
 
     visit(to)
     return done, executed, keys
