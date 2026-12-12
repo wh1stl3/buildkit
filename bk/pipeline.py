@@ -184,7 +184,7 @@ def explain_miss(previous, current):
 @contextmanager
 def node_output_dir(work, cache, name, deterministic):
     if not deterministic:
-        yield Path(tempfile.mkdtemp(prefix=name + "-", dir=work))
+        yield Path(tempfile.mkdtemp(prefix=name + "-", dir=work)), False
         return
     object_work = Path(cache).resolve() / "object-work"
     object_work.mkdir(parents=True, exist_ok=True)
@@ -200,11 +200,11 @@ def node_output_dir(work, cache, name, deterministic):
         else:
             locked = True
         if not locked:
-            yield Path(tempfile.mkdtemp(prefix=name + "-", dir=work))
+            yield Path(tempfile.mkdtemp(prefix=name + "-", dir=work)), False
             return
         out = object_work / name
         out.mkdir(parents=True, exist_ok=True)
-        yield out
+        yield out, True
     finally:
         if locked and fcntl is not None:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
@@ -278,7 +278,7 @@ def build_nodes(profile, config, work, cache, to, cache_enabled, input_records=N
                                **({"kind": item["kind"]} if "kind" in item else {})})
         cwd = (root / node.get("cwd", ".")).resolve()
         deterministic_out = bool(node.get("object_cache") and cache_enabled)
-        with node_output_dir(work, cache, name, deterministic_out) as out:
+        with node_output_dir(work, cache, name, deterministic_out) as (out, locked):
             tree_roots = {item["tree"]: str((root / trees[item["tree"]]["path"]).resolve())
                           for item in node["inputs"] if "tree" in item}
             env = node_environment(work, environment)
@@ -340,8 +340,13 @@ def build_nodes(profile, config, work, cache, to, cache_enabled, input_records=N
                 env["BK_INCREMENTAL_SOURCE"] = str((root / trees[incremental]["path"]).resolve())
                 env["BK_INCREMENTAL_DIGEST"] = tree_digests[incremental]
                 if cache_enabled:
-                    env["BK_INCREMENTAL_WORKSPACE"] = str(
-                        Path(cache).resolve() / "incremental" / name / key(family))
+                    if node.get("object_cache"):
+                        env["BK_INCREMENTAL_WORKSPACE"] = str(
+                            Path(cache).resolve() / "incremental" / name
+                            if locked else out / "incremental")
+                    else:
+                        env["BK_INCREMENTAL_WORKSPACE"] = str(
+                            Path(cache).resolve() / "incremental" / name / key(family))
             action = key(declaration)
             outputs = [out / value[6:] for value in node["outputs"]]
             snapshot_dir = Path(cache) / "last-declaration"

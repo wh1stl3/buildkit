@@ -814,3 +814,108 @@ class BuildTests(unittest.TestCase):
                         self.assertTrue(done_3["compile"][0].parent.is_relative_to((root / "work-3").resolve()))
                     finally:
                         fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+    def test_incremental_tree_with_object_cache_keeps_fixed_workspace_across_family_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            ccache = bin_dir / ("ccache.py" if os.name == "nt" else "ccache")
+            ccache.write_text(
+                f"#!{sys.executable}\n"
+                "import hashlib, json, os, pathlib, sys\n"
+                "cache = pathlib.Path(os.environ['CCACHE_DIR'])\n"
+                "stats_path = cache / 'stats.json'\n"
+                "stats = json.loads(stats_path.read_text()) if stats_path.exists() else {'hits': 0, 'misses': 0}\n"
+                "args = sys.argv[1:]\n"
+                "out = pathlib.Path(args[args.index('-o') + 1])\n"
+                "src = pathlib.Path(args[args.index('-c') + 1])\n"
+                "key = hashlib.sha256(json.dumps({'args': args, 'src': src.read_text()}).encode()).hexdigest()\n"
+                "entry = cache / f'{key}.o'\n"
+                "if entry.exists():\n"
+                "    stats['hits'] += 1\n"
+                "    out.write_bytes(entry.read_bytes())\n"
+                "else:\n"
+                "    stats['misses'] += 1\n"
+                "    data = f'obj:{src.name}:{key}'.encode()\n"
+                "    entry.write_bytes(data)\n"
+                "    out.write_bytes(data)\n"
+                "stats_path.write_text(json.dumps(stats))\n",
+                encoding="utf-8",
+            )
+            ccache.chmod(0o755)
+            tree = root / "src-tree"
+            tree.mkdir()
+            (tree / "a.c").write_text("int a(void) { return 1; }\n", encoding="utf-8")
+            (tree / "b.c").write_text("int b(void) { return 2; }\n", encoding="utf-8")
+            builder = root / "xnu_objects.py"
+            def write_builder(macro_b):
+                builder.write_text(
+                    "import json, os, pathlib, shutil, subprocess, sys\n"
+                    "out = pathlib.Path(sys.argv[1])\n"
+                    "ws = pathlib.Path(os.environ['BK_INCREMENTAL_WORKSPACE'])\n"
+                    "src_root = pathlib.Path(os.environ['BK_INCREMENTAL_SOURCE'])\n"
+                    "work_tree = ws / 'work' / 'tree'\n"
+                    "work_tree.mkdir(parents=True, exist_ok=True)\n"
+                    "prefix_flag = f'-ffile-prefix-map={work_tree}=/__build__'\n"
+                    "wrapper = os.environ['BK_OBJECT_CACHE_WRAPPER']\n"
+                    "objs = []\n"
+                    f"for name, flag in (('a', '-DA=1'), ('b', {macro_b!r})):\n"
+                    "    src = work_tree / f'{name}.c'\n"
+                    "    shutil.copyfile(src_root / f'{name}.c', src)\n"
+                    "    obj = work_tree / f'{name}.o'\n"
+                    "    subprocess.run([wrapper, 'clang', prefix_flag, flag, '-c', str(src), '-o', str(obj)], check=True)\n"
+                    "    objs.append(obj.read_bytes())\n"
+                    "(out / 'objects.tar').write_bytes(b'|'.join(objs))\n"
+                    "(out / 'meta.json').write_text(json.dumps({'ws': str(ws), 'digest': os.environ['BK_INCREMENTAL_DIGEST']}))\n",
+                    encoding="utf-8",
+                )
+
+            profile = root / "profile.json"
+            profile.write_text(json.dumps({
+                "source_trees": {"src": {"path": str(tree)}},
+                "nodes": {"xnu-objects": {
+                    "relocatable": True,
+                    "object_cache": True,
+                    "incremental_tree": "src",
+                    "command": [sys.executable, "-B", str(builder), "{out}"],
+                    "inputs": [{"tree": "src"}, {"path": str(builder), "kind": "source"}],
+                    "outputs": ["{out}/objects.tar", "{out}/meta.json"],
+                }},
+            }), encoding="utf-8")
+            cache_dir = root / "cache"
+            options = {"env": {"PATH": f"{bin_dir}{os.pathsep}{os.defpath}"}}
+
+            write_builder("-DB=1")
+            done_1, exec_1, _ = build(profile, "", root / "work-1", cache_dir, environment=options)
+            self.assertEqual(exec_1, ["xnu-objects"])
+            meta_1 = json.loads(done_1["xnu-objects"][1].read_text())
+            self.assertEqual(meta_1["ws"], str((cache_dir / "incremental/xnu-objects").resolve()))
+            self.assertEqual(meta_1["digest"], input_digest(tree))
+            self.assertEqual(json.loads((cache_dir / "object-cache/stats.json").read_text()),
+                             {"hits": 0, "misses": 2})
+
+            write_builder("-DB=2")
+            done_2, exec_2, _ = build(profile, "", root / "work-2", cache_dir, environment=options)
+            self.assertEqual(exec_2, ["xnu-objects"])
+            meta_2 = json.loads(done_2["xnu-objects"][1].read_text())
+            self.assertEqual(meta_2["ws"], meta_1["ws"])
+            self.assertEqual(meta_2["digest"], meta_1["digest"])
+            stats_2 = json.loads((cache_dir / "object-cache/stats.json").read_text())
+            self.assertEqual(stats_2["hits"], 1)
+            self.assertEqual(stats_2["misses"], 3)
+
+            if os.name == "posix":
+                import fcntl
+                lock_path = cache_dir / "object-work/xnu-objects.lock"
+                with lock_path.open("a+") as handle:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    try:
+                        write_builder("-DB=3")
+                        done_3, exec_3, _ = build(profile, "", root / "work-3", cache_dir, environment=options)
+                        self.assertEqual(exec_3, ["xnu-objects"])
+                        meta_3 = json.loads(done_3["xnu-objects"][1].read_text())
+                        self.assertNotEqual(meta_3["ws"], meta_1["ws"])
+                        self.assertTrue(Path(meta_3["ws"]).is_relative_to((root / "work-3").resolve()))
+                    finally:
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
