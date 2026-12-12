@@ -100,3 +100,27 @@ class PrimitiveTests(unittest.TestCase):
             with self.assertRaises(CacheCorrupt):
                 cache.get(k, root / "bad")
             self.assertFalse((root / "bad").exists())
+
+    def test_cache_get_files_hardlinks_and_replaces_existing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = Cache(root / "cache")
+            out = root / "out" / "result.bin"
+            out.parent.mkdir(parents=True)
+            out.write_bytes(b"first")
+            cache.put_files("action-1", [out])
+            out.write_bytes(b"second")
+            cache.put_files("action-2", [out])
+
+            self.assertTrue(cache.get_files("action-1", [out]))
+            self.assertEqual(out.read_bytes(), b"first")
+            if os.name == "posix":
+                cached = root / "cache" / "action-1" / "0"
+                self.assertEqual(out.stat().st_ino, cached.stat().st_ino)
+
+            self.assertTrue(cache.get_files("action-2", [out]))
+            self.assertEqual(out.read_bytes(), b"second")
+
+            with mock.patch("bk.cache.os.link", side_effect=OSError("EXDEV")):
+                self.assertTrue(cache.get_files("action-1", [out]))
+            self.assertEqual(out.read_bytes(), b"first")

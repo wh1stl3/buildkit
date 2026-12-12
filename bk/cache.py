@@ -53,7 +53,13 @@ class Cache:
                     raise ValueError("output digest")
             for index, output in enumerate(outputs):
                 output.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(entry / str(index), output)
+                if output.exists() or output.is_symlink():
+                    output.unlink()
+                source = entry / str(index)
+                try:
+                    os.link(source, output)
+                except OSError:
+                    shutil.copyfile(source, output)
         except (OSError, ValueError, TypeError, KeyError):
             return False
         return True
@@ -62,8 +68,9 @@ class Cache:
         stage = Path(tempfile.mkdtemp(prefix=".stage-", dir=self.root))
         hashes = []
         for index, output in enumerate(outputs):
-            shutil.copyfile(output, stage / str(index))
-            hashes.append(digest(stage / str(index)))
+            staged = stage / str(index)
+            shutil.copyfile(output, staged)
+            hashes.append(digest(staged))
         (stage / "record.json").write_bytes(encode({"key": action, "sha256": hashes}))
         entry = self.root / action
         if entry.exists():
